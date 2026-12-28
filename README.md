@@ -48,21 +48,26 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   Pixel 10, Pixel Tablet, TV, Wear, ...) including the camera cutout and glass overlay; devices
   without a skin (physical phones) use a simple rounded bezel. The preview resizes with the window:
   it is as tall as the window allows and shrinks to fit narrow windows. Clicks on the bezel are
-  ignored and clicks on the screen map through the frame geometry to device pixels. The top
-  toolbar mirrors the Android Studio emulator window: Power, Vol −, Vol +, Rotate L / Rotate R,
-  Back, Home, Recents, Screenshot and **Extended Controls**. The side panel adds Enter, Delete,
-  Tab, Esc, Scroll up/down, and text or text + Enter. **Stop emulator** (or **Disconnect** for a
-  Wi-Fi device) and **← Devices** are in the header.
+  ignored and clicks on the screen map through the frame geometry to device pixels; dragging on
+  the preview sends touch down/move/up events (swipe, scroll, map pan). The top toolbar mirrors
+  the Android Studio emulator window: Power, Vol −, Vol +, Rotate L / Rotate R, Back, Home,
+  Recents, Screenshot and **Extended Controls**. The side panel adds Enter, Delete, Tab, Esc,
+  Scroll up/down, and text or text + Enter. **Stop emulator** (or **Disconnect** for a Wi-Fi
+  device) and **← Devices** are in the header.
 - **Native Extended Controls (same as Android Studio)**: GUI-started emulators run with their Qt
   window hidden and a loopback gRPC endpoint (`-qt-hide-window -grpc <port> -grpc-use-token`).
   **Extended Controls** calls `UiController/ShowExtendedControls` over that endpoint, exactly like
   Android Studio's Running Devices window, so the emulator's own dialog opens with every page it
   ships with: Displays, Cellular, Battery, Camera, Location, Phone, Directional pad, Microphone,
   Fingerprint, Virtual sensors, Bug report, Snapshots, Record and Playback, Settings and Help.
-- **Low-latency input**: input commands are queued in order (no dropped taps) and sent through
-  one persistent `adb shell` per device instead of starting adb for every tap; the capture worker
-  is nudged to take a fresh frame as soon as input is sent. The preview still takes about a second
-  per raw screenshot, so the screen updates after the next capture, not after a 3 second wait.
+- **Live preview and touch (like Android Studio)**: GUI-started emulators expose the emulator's
+  built-in gRPC endpoint. The control page polls RGBA frames with `getScreenshot` and sends taps
+  and drags with `sendTouch`, so the preview runs at roughly 25 fps when the screen changes and
+  reacts to input immediately (the capture loop is woken by every touch); the bezel is cached
+  and only the screen pixels are rescaled per frame with a box filter. Keys, text and scroll
+  buttons still go through one persistent `adb shell` per device, with one-shot adb commands as
+  fallback. Physical phones and emulators without the gRPC endpoint fall back to
+  `adb exec-out screencap` (about once a second) and `input tap` / `input swipe`.
 - **Physical devices**: USB phones/tablets appear in a **Physical devices** list (with model,
   serial, USB/Wi-Fi and ready state; unauthorized devices show the state and the USB-debugging
   hint). Network devices have **Disconnect**; all ready devices have **Control**.
@@ -305,12 +310,20 @@ shell fallback; target by text, `id:` or coordinates there. Within one MCP sessi
   `target_height`; the view recomputes it from `Cx::window_size()` on every render, so the framed
   device grows and shrinks with the window. Without a skin (physical phones, unknown devices) it
   falls back to a plain rounded bezel with direct area-downscaled frames.
+- **Live preview over gRPC**: `emulator_grpc::EmulatorClient` keeps one tonic channel to the
+  emulator (`EmulatorController/getScreenshot` at RGBA8888 native resolution, `sendTouch`, and
+  `UiController/ShowExtendedControls`). The capture thread polls `getScreenshot` about every
+  35 ms while the frame changes (55 ms when idle), skips composition when the frame and preview
+  height are unchanged, and falls back to `adb exec-out screencap` for physical devices or
+  emulators started without gRPC. `skin::SkinRenderer` caches the resized bezel background and
+  foreground mask per preview height and uses a box-filter downscale for the screen, cutting
+  per-frame composition from about 50 ms to about 9 ms.
 - **Low-latency input**: the control page keeps a dedicated input thread with an ordered queue
-  (`ControlCmd`) and a persistent `adb shell` (`device::InputSession`); tap, swipe, key chords and
-  text are written as shell lines (`input tap`, `input keyevent`, `input keycombination`,
-  `input text`). After each command it signals a condvar that wakes the capture thread for an
-  immediate fresh frame. If the persistent shell dies it restarts, then falls back to one-shot adb
-  commands.
+  (`ControlCmd`). Touches are sent as gRPC `sendTouch` down/move/up events (falling back to
+  `adb input tap` / `input swipe` for physical devices); key chords and text go through a
+  persistent `adb shell` (`device::InputSession`). Every touch or command signals a condvar that
+  wakes the capture thread for an immediate fresh frame. If the persistent shell dies it restarts,
+  then falls back to one-shot adb commands.
 - **Rune** is pinned to an exact `dev` revision in the workspace `Cargo.toml`; all Rune
   dependencies (`rune`, `rune-kit`) must share that same URL and `rev` (see "Bumping Rune" below).
 
@@ -365,9 +378,11 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
 
 - The GUI runs on Linux, macOS and Windows; release archives are built by
   `.github/workflows/release.yml` for all three platforms.
-- The live preview refreshes about once a second (`adb exec-out screencap` takes ~1 s on a typical
-  emulator); it is for watching and simple interaction, not for 60 fps mirroring (use `scrcpy` for
-  that). Taps, keys, scrolls and typing are sent immediately regardless of the preview frame rate.
+- Emulators started from AVD Manager stream through the emulator's gRPC endpoint at about
+  25 fps while the screen changes, with instant touch input. Physical phones and emulators started
+  with `-no-window` fall back to `adb exec-out screencap` (about once a second); use `scrcpy` for
+  60 fps mirroring of physical phones. Taps, keys, scrolls and typing are sent immediately
+  regardless of the preview frame rate.
 - The device profile list comes from `avdmanager list device`, which lags newer Google hardware; the
   newest Pixel profiles bundled inside Android Studio (such as `pixel_10`) may not be offered when
   creating an AVD. Pick the closest profile or edit an existing AVD.

@@ -3,10 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use rune::{
-    Cx, El, PointerButton, PointerEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
-    text,
-};
+use rune::{Cx, Drag, El, Phase, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Field, Kit, Progress, Select,
     SelectAppearance, Spinner, TextInput, Toast, ToastRegion,
@@ -20,10 +17,11 @@ use crate::{
     ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, State,
     cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
     close_selects, control_command, control_extended_controls, control_key, control_rotate,
-    control_rotate_left, control_screenshot, control_scroll, map_composed_pointer, open_control,
-    open_create, open_edit, open_packages, open_pair, reload_packages, request_action,
-    request_refresh, send_control_text, set_device_choice, set_image_choice, start_install,
-    start_setup, submit_form, submit_pair, toggle_device_open, toggle_image_open,
+    control_rotate_left, control_screenshot, control_scroll, map_composed_pointer,
+    map_composed_pointer_clamped, open_control, open_create, open_edit, open_packages, open_pair,
+    reload_packages, request_action, request_refresh, send_control_text, set_device_choice,
+    set_image_choice, start_install, start_setup, submit_form, submit_pair, toggle_device_open,
+    toggle_image_open,
 };
 
 pub const SDK_MISSING: &str = "Android SDK not found. Set ANDROID_HOME to an SDK folder that has \
@@ -637,29 +635,51 @@ fn control_preview(control: &Control, k: &Kit, preview_h: f32) -> El {
             .key("device-screen")
             .h(preview_h)
             .pixels(pixels)
-            .on_any_press(
-                |s: &mut State, button: PointerButton, p: PointerEvent, _tx: &mut Tx| {
-                    if button != PointerButton::Primary {
-                        return;
-                    }
+            .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+                let mapped = {
                     let Some(control) = s.control.as_ref() else {
                         return;
                     };
-                    if control.frame.is_none() || control.error.is_some() {
-                        return;
-                    }
-                    let (nx, ny) = if p.w > 0.0 && p.h > 0.0 {
-                        (p.x / p.w, p.y / p.h)
-                    } else {
-                        return;
-                    };
-                    if let Some((x, y)) =
-                        map_composed_pointer(nx, ny, control.screen_rect, control.device_size)
+                    if control.frame.is_none()
+                        || control.error.is_some()
+                        || d.w <= 0.0
+                        || d.h <= 0.0
                     {
-                        control_command(s, ControlCmd::Tap(x, y));
+                        return;
                     }
-                },
-            ),
+                    let (nx, ny) = (d.x / d.w, d.y / d.h);
+                    match d.phase {
+                        Phase::Down => {
+                            map_composed_pointer(nx, ny, control.screen_rect, control.device_size)
+                        }
+                        Phase::Move | Phase::Up => {
+                            if !s.preview_touch_active {
+                                return;
+                            }
+                            map_composed_pointer_clamped(
+                                nx,
+                                ny,
+                                control.screen_rect,
+                                control.device_size,
+                            )
+                        }
+                    }
+                };
+                let Some((x, y)) = mapped else {
+                    return;
+                };
+                match d.phase {
+                    Phase::Down => {
+                        s.preview_touch_active = true;
+                        control_command(s, ControlCmd::TouchDown(x, y));
+                    }
+                    Phase::Move => control_command(s, ControlCmd::TouchMove(x, y)),
+                    Phase::Up => {
+                        s.preview_touch_active = false;
+                        control_command(s, ControlCmd::TouchUp(x, y));
+                    }
+                }
+            }),
         None => el()
             .key("device-placeholder")
             .w((preview_h * aspect).round())
@@ -868,7 +888,7 @@ fn control_panel(control: &Control, k: &Kit) -> El {
             .child(text(status).font(k.ty.small).color(k.c.text_faint))
             .child(spacer())
             .child(
-                text("Preview refreshes about once a second")
+                text("Click or drag the preview · live over emulator gRPC")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint),
             ),
@@ -2172,6 +2192,63 @@ mod tests {
             assert!(rt.find("new-avd").is_some(), "{scene} header still renders");
             assert!(rt.find("refresh").is_some());
         }
+    }
+
+    #[test]
+    fn preview_pointer_sends_touch_down_move_up_commands() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        rt.update(move |s, _| {
+            crate::scene_control(s);
+            s.control.as_mut().unwrap().commands = cmd_tx;
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("device-screen").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_move(x + 12.0, y + 6.0);
+        rt.frame(0.0);
+        rt.pointer_up(x + 12.0, y + 6.0);
+        rt.frame(0.0);
+        let commands: Vec<ControlCmd> = cmd_rx.try_iter().collect();
+        assert!(
+            matches!(commands.first(), Some(ControlCmd::TouchDown(..))),
+            "press starts a touch: {} commands",
+            commands.len()
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, ControlCmd::TouchMove(..))),
+            "drag sends a touch move"
+        );
+        assert!(
+            matches!(commands.last(), Some(ControlCmd::TouchUp(..))),
+            "release ends the touch"
+        );
+    }
+
+    #[test]
+    fn bezel_press_does_not_start_a_touch() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        rt.update(move |s, _| {
+            crate::scene_control(s);
+            let control = s.control.as_mut().unwrap();
+            control.commands = cmd_tx;
+            // A device frame whose screen sits away from the preview centre.
+            control.screen_rect = (0.9, 0.9, 0.05, 0.05);
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("device-screen").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            cmd_rx.try_iter().next().is_none(),
+            "clicks on the bezel produce no touch commands"
+        );
     }
 
     #[test]

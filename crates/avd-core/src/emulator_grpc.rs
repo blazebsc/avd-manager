@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::device::RawFrame;
 use crate::sdk::{self, Sdk};
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -34,6 +35,49 @@ struct ThemingStyle {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct Empty {}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct ImageFormat {
+    /// 0 = PNG, 1 = RGBA8888, 2 = RGB888.
+    #[prost(int32, tag = "1")]
+    format: i32,
+    #[prost(uint32, tag = "3")]
+    width: u32,
+    #[prost(uint32, tag = "4")]
+    height: u32,
+    #[prost(uint32, tag = "5")]
+    display: u32,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct Image {
+    #[prost(message, optional, tag = "1")]
+    format: Option<ImageFormat>,
+    #[prost(bytes = "vec", tag = "4")]
+    image: Vec<u8>,
+    #[prost(uint32, tag = "5")]
+    seq: u32,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct Touch {
+    #[prost(int32, tag = "1")]
+    x: i32,
+    #[prost(int32, tag = "2")]
+    y: i32,
+    #[prost(int32, tag = "3")]
+    identifier: i32,
+    #[prost(int32, tag = "4")]
+    pressure: i32,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct TouchEvent {
+    #[prost(message, repeated, tag = "1")]
+    touches: Vec<Touch>,
+    #[prost(int32, tag = "2")]
+    display: i32,
+}
 
 /// A running emulator's local gRPC endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +298,138 @@ where
         .build()
         .map_err(|e| format!("cannot start async runtime: {e}"))?;
     runtime.block_on(future())
+}
+
+/// Persistent connection to the emulator's `EmulatorController` gRPC service, used for the
+/// fast live screen preview (`getScreenshot`) and touch injection (`sendTouch`), the same
+/// channel Android Studio's embedded emulator uses.
+pub struct EmulatorClient {
+    runtime: tokio::runtime::Runtime,
+    channel: tonic::transport::Channel,
+    token: String,
+    pub endpoint: GrpcEndpoint,
+}
+
+impl EmulatorClient {
+    pub fn connect(sdk: &Sdk, avd: &str, serial: &str) -> Result<Self, String> {
+        let endpoint = endpoint(sdk, avd, serial).ok_or_else(|| {
+            "no emulator gRPC endpoint (start the emulator from AVD Manager or with -grpc)"
+                .to_string()
+        })?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start async runtime: {e}"))?;
+        let address = format!("http://127.0.0.1:{}", endpoint.port);
+        let channel = runtime.block_on(async {
+            tonic::transport::Endpoint::from_shared(address)
+                .map_err(|e| format!("invalid emulator gRPC address: {e}"))?
+                .connect_timeout(Duration::from_millis(900))
+                .timeout(Duration::from_secs(4))
+                .connect()
+                .await
+                .map_err(|e| {
+                    format!(
+                        "cannot connect to the emulator's gRPC endpoint on port {}: {e}",
+                        endpoint.port
+                    )
+                })
+        })?;
+        Ok(EmulatorClient {
+            runtime,
+            channel,
+            token: endpoint.token.clone(),
+            endpoint,
+        })
+    }
+
+    fn call<M1, M2>(&self, path: &'static str, message: M1) -> Result<M2, String>
+    where
+        M1: prost::Message + Default + 'static,
+        M2: prost::Message + Default + 'static,
+    {
+        let channel = self.channel.clone();
+        let token = self.token.clone();
+        self.runtime.block_on(async move {
+            let mut grpc =
+                tonic::client::Grpc::new(channel).max_decoding_message_size(64 * 1024 * 1024);
+            grpc.ready()
+                .await
+                .map_err(|e| format!("emulator gRPC endpoint is not ready: {e}"))?;
+            let mut request = tonic::Request::new(message);
+            let auth = format!("Bearer {token}");
+            request.metadata_mut().insert(
+                "authorization",
+                auth.parse()
+                    .map_err(|_| "invalid emulator gRPC token".to_string())?,
+            );
+            let response = grpc
+                .unary(
+                    request,
+                    tonic::codegen::http::uri::PathAndQuery::from_static(path),
+                    tonic_prost::ProstCodec::<M1, M2>::default(),
+                )
+                .await
+                .map_err(|status| {
+                    format!(
+                        "emulator gRPC call failed ({}): {}",
+                        status.code(),
+                        status.message()
+                    )
+                })?;
+            Ok(response.into_inner())
+        })
+    }
+
+    /// Grab the current screen frame as top-down RGBA8888 at native resolution.
+    pub fn screenshot(&self) -> Result<RawFrame, String> {
+        let image: Image = self.call(
+            "/android.emulation.control.EmulatorController/getScreenshot",
+            ImageFormat {
+                format: 1,
+                width: 0,
+                height: 0,
+                display: 0,
+            },
+        )?;
+        let format = image.format.unwrap_or_default();
+        let (width, height) = (format.width, format.height);
+        if width == 0 || height == 0 {
+            return Err("the display is inactive".to_string());
+        }
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if image.image.len() != expected {
+            return Err(format!(
+                "unexpected screenshot size {} for {width}x{height}",
+                image.image.len()
+            ));
+        }
+        Ok(RawFrame {
+            width,
+            height,
+            rgba: image.image,
+        })
+    }
+
+    /// Press (`down = true`) or release (`down = false`) a single finger at device pixels.
+    pub fn send_touch(&self, x: i32, y: i32, down: bool) -> Result<(), String> {
+        let touch = Touch {
+            x,
+            y,
+            identifier: 0,
+            pressure: if down { 1 } else { 0 },
+        };
+        let _: Empty = self.call(
+            "/android.emulation.control.EmulatorController/sendTouch",
+            TouchEvent {
+                touches: vec![touch],
+                display: 0,
+            },
+        )?;
+        Ok(())
+    }
 }
 
 /// Open the emulator's own Extended Controls window, the same dialog Android Studio opens.

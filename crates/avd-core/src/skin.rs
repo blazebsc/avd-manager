@@ -216,6 +216,245 @@ impl ComposedFrame {
     }
 }
 
+/// Reusable renderer for live frames of one skin: caches the resized background and foreground
+/// overlay and scales each screen frame with a box filter, so repeated frames are fast enough
+/// for live preview (the one-shot `Skin::compose` re-resizes the whole bezel every time).
+pub struct SkinRenderer {
+    skin: Skin,
+    cached_height: Option<u32>,
+    prepared: Option<PreparedSkin>,
+}
+
+struct PreparedSkin {
+    cw: u32,
+    ch: u32,
+    dx: i32,
+    dy: i32,
+    dw: u32,
+    dh: u32,
+    background: Vec<u8>,
+    /// Non-transparent foreground pixels as (canvas byte offset, RGBA).
+    foreground: Vec<(usize, [u8; 4])>,
+    screen_rect: (f32, f32, f32, f32),
+}
+
+impl SkinRenderer {
+    pub fn new(skin: Skin) -> Self {
+        SkinRenderer {
+            skin,
+            cached_height: None,
+            prepared: None,
+        }
+    }
+
+    pub fn skin(&self) -> &Skin {
+        &self.skin
+    }
+
+    fn prepare(&mut self, target_height: u32) {
+        let layout = &self.skin.layout;
+        let scale = target_height as f32 / layout.layout_height.max(1) as f32;
+        let cw = ((layout.layout_width as f32 * scale).round() as u32).max(1);
+        let ch = target_height;
+        let dx = (layout.offset_x as f32 * scale).round() as i32;
+        let dy = (layout.offset_y as f32 * scale).round() as i32;
+        let dw = ((layout.display_width as f32 * scale).round() as u32).max(1);
+        let dh = ((layout.display_height as f32 * scale).round() as u32).max(1);
+        let background =
+            image::imageops::resize(&self.skin.background, cw, ch, FilterType::Triangle).into_raw();
+        let mut foreground = Vec::new();
+        if let Some(fg) = &self.skin.foreground {
+            let resized = if fg.dimensions() == (dw, dh) {
+                fg.clone()
+            } else {
+                image::imageops::resize(fg, dw, dh, FilterType::Triangle)
+            };
+            let raw = resized.as_raw();
+            for y in 0..dh as i32 {
+                let cy = dy + y;
+                if cy < 0 || cy >= ch as i32 {
+                    continue;
+                }
+                for x in 0..dw as i32 {
+                    let cx = dx + x;
+                    if cx < 0 || cx >= cw as i32 {
+                        continue;
+                    }
+                    let s = ((y as u32 * dw + x as u32) * 4) as usize;
+                    let alpha = raw[s + 3];
+                    if alpha != 0 {
+                        let d = ((cy as u32 * cw + cx as u32) * 4) as usize;
+                        foreground.push((d, [raw[s], raw[s + 1], raw[s + 2], alpha]));
+                    }
+                }
+            }
+        }
+        let screen_rect = (
+            dx as f32 / cw as f32,
+            dy as f32 / ch as f32,
+            dw as f32 / cw as f32,
+            dh as f32 / ch as f32,
+        );
+        self.prepared = Some(PreparedSkin {
+            cw,
+            ch,
+            dx,
+            dy,
+            dw,
+            dh,
+            background,
+            foreground,
+            screen_rect,
+        });
+        self.cached_height = Some(target_height);
+    }
+
+    /// Compose a live frame into the skin at `target_height`. Portrait frames take the fast
+    /// cached path; frames that need rotating fall back to `Skin::compose`.
+    pub fn render(
+        &mut self,
+        frame: &RawFrame,
+        target_height: u32,
+    ) -> Result<ComposedFrame, String> {
+        let target_height = target_height.clamp(120, 4096);
+        let display_landscape = self.skin.layout.display_width > self.skin.layout.display_height;
+        let device_landscape = frame.width > frame.height;
+        let square = frame.width == frame.height
+            || self.skin.layout.display_width == self.skin.layout.display_height;
+        let k: u8 = if square || device_landscape == display_landscape {
+            0
+        } else if !display_landscape {
+            1
+        } else {
+            3
+        };
+        if k != 0 {
+            return self.skin.compose(frame, target_height);
+        }
+        if self.cached_height != Some(target_height) {
+            self.prepare(target_height);
+        }
+        let prepared = self.prepared.as_ref().ok_or("skin is not prepared")?;
+        let mut canvas = prepared.background.clone();
+        blit_downscale(
+            &frame.rgba,
+            frame.width as usize,
+            frame.height as usize,
+            &mut canvas,
+            prepared.cw as usize,
+            prepared.ch as usize,
+            prepared.dx,
+            prepared.dy,
+            prepared.dw as usize,
+            prepared.dh as usize,
+        );
+        for (offset, rgba) in &prepared.foreground {
+            blend_pixel(&mut canvas, *offset, *rgba);
+        }
+        Ok(ComposedFrame {
+            width: prepared.cw,
+            height: prepared.ch,
+            rgba: canvas,
+            screen_rect: prepared.screen_rect,
+            device: (frame.width, frame.height),
+            rotated: false,
+        })
+    }
+}
+
+/// Box-filter downscale `src` (sw x sh RGBA) into the `dw x dh` rectangle at (`dx`, `dy`) of
+/// `dst` (cw x ch RGBA). Averages all covered source pixels, which keeps text crisp when the
+/// preview is several times smaller than the device screen.
+#[allow(clippy::too_many_arguments)]
+fn blit_downscale(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dst: &mut [u8],
+    cw: usize,
+    ch: usize,
+    dx: i32,
+    dy: i32,
+    dw: usize,
+    dh: usize,
+) {
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    if src.len() < sw * sh * 4 || dst.len() < cw * ch * 4 {
+        return;
+    }
+    let spans = |dst_len: usize, src_len: usize| -> Vec<(usize, usize)> {
+        (0..dst_len)
+            .map(|i| {
+                let a = ((i as u64 * src_len as u64) / dst_len as u64) as usize;
+                let b = ((((i as u64 + 1) * src_len as u64).saturating_sub(1)) / dst_len as u64 + 1)
+                    as usize;
+                (a.min(src_len - 1), b.clamp(a + 1, src_len))
+            })
+            .collect()
+    };
+    let xs = spans(dw, sw);
+    let ys = spans(dh, sh);
+    for (yi, &(y0, y1)) in ys.iter().enumerate() {
+        let cy = dy + yi as i32;
+        if cy < 0 || cy >= ch as i32 {
+            continue;
+        }
+        let ny = (y1 - y0) as u32;
+        let row_base = cy as usize * cw * 4;
+        for (xi, &(x0, x1)) in xs.iter().enumerate() {
+            let cx = dx + xi as i32;
+            if cx < 0 || cx >= cw as i32 {
+                continue;
+            }
+            let nx = (x1 - x0) as u32;
+            let count = nx * ny;
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                let mut i = (sy * sw + x0) * 4;
+                for _ in x0..x1 {
+                    r += src[i] as u32;
+                    g += src[i + 1] as u32;
+                    b += src[i + 2] as u32;
+                    a += src[i + 3] as u32;
+                    i += 4;
+                }
+            }
+            let half = count / 2;
+            let d = row_base + cx as usize * 4;
+            dst[d] = ((r + half) / count).min(255) as u8;
+            dst[d + 1] = ((g + half) / count).min(255) as u8;
+            dst[d + 2] = ((b + half) / count).min(255) as u8;
+            dst[d + 3] = ((a + half) / count).min(255) as u8;
+        }
+    }
+}
+
+/// Alpha-blend one RGBA pixel onto a canvas pixel (same result as `Skin::over`).
+fn blend_pixel(canvas: &mut [u8], offset: usize, rgba: [u8; 4]) {
+    let sa = rgba[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        canvas[offset..offset + 4].copy_from_slice(&rgba);
+        return;
+    }
+    let da = canvas[offset + 3] as u32;
+    let inv = 255 - sa;
+    let out_a = sa * 255 + da * inv;
+    if out_a == 0 {
+        canvas[offset..offset + 4].copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    for c in 0..3 {
+        let v = (rgba[c] as u32 * sa * 255 + canvas[offset + c] as u32 * da * inv) / out_a;
+        canvas[offset + c] = v.min(255) as u8;
+    }
+    canvas[offset + 3] = ((out_a + 127) / 255) as u8;
+}
+
 fn load_rgba(path: &Path) -> Result<RgbaImage, String> {
     let image = image::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(image.to_rgba8())
@@ -651,5 +890,72 @@ layouts {
         assert_eq!((landscape.layout_width, landscape.layout_height), (8, 6));
         assert_eq!(landscape.background, dir.join("l.png"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renderer_matches_compose_geometry_and_reuses_cached_layers() {
+        let dir = temp_skin("render");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("layout"),
+            r#"parts {
+  device { display { width 4 height 6 } }
+  portrait { background { image back.png } }
+}
+layouts {
+  portrait {
+    width 8
+    height 10
+    part1 { name portrait x 0 y 0 }
+    part2 { name device x 2 y 2 }
+  }
+}
+"#,
+        )
+        .unwrap();
+        image::RgbaImage::from_pixel(8, 10, image::Rgba([20, 40, 200, 255]))
+            .save(dir.join("back.png"))
+            .unwrap();
+        let skin = Skin::load(&dir, (4, 6)).unwrap();
+        let mut renderer = SkinRenderer::new(skin);
+        let raw = RawFrame {
+            width: 4,
+            height: 6,
+            rgba: [250, 10, 10, 255].repeat(24),
+        };
+        let fast = renderer.render(&raw, 300).unwrap();
+        assert_eq!((fast.width, fast.height), (240, 300));
+        assert_eq!(fast.device, (4, 6));
+        // Display rect: 4/8 * 240 = 120 wide, 6/10 * 300 = 180 tall, offset (60, 60).
+        assert_eq!(fast.screen_rect, (0.25, 0.2, 0.5, 0.6));
+        assert_eq!(fast.pointer_to_device(0.5, 0.5), Some((2, 3)));
+        assert!(fast.pointer_to_device(0.01, 0.5).is_none());
+        let cx = (0.5 * fast.width as f32) as usize;
+        let cy = (0.5 * fast.height as f32) as usize;
+        let idx = (cy * fast.width as usize + cx) * 4;
+        assert_eq!(&fast.rgba[idx..idx + 3], &[250, 10, 10]);
+        assert_eq!(&fast.rgba[0..3], &[20, 40, 200]);
+        // Changing the preview height rebuilds the cache and keeps the geometry right.
+        let resized = renderer.render(&raw, 200).unwrap();
+        assert_eq!((resized.width, resized.height), (160, 200));
+        assert_eq!(resized.screen_rect, (0.25, 0.2, 0.5, 0.6));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[ignore = "needs a running emulator started by AVD Manager; reads its gRPC screenshot"]
+    fn live_grpc_screenshot_renders_with_the_sdk_skin() {
+        let avd = std::env::var("AVD_TEST_AVD").unwrap_or_else(|_| "Pixel_10".to_string());
+        let serial = std::env::var("AVD_TEST_SERIAL").expect("set AVD_TEST_SERIAL");
+        let sdk = crate::sdk::Sdk::discover().expect("Android SDK");
+        let client = crate::emulator_grpc::EmulatorClient::connect(&sdk, &avd, &serial)
+            .expect("gRPC emulator client");
+        let raw = client.screenshot().expect("gRPC screenshot");
+        assert!(raw.width > 0 && raw.height > 0);
+        assert_eq!(raw.rgba.len(), raw.width as usize * raw.height as usize * 4);
+        let skin = Skin::load(&sdk.root.join("skins/pixel_10"), (raw.width, raw.height)).unwrap();
+        let mut renderer = SkinRenderer::new(skin);
+        let composed = renderer.render(&raw, 640).expect("render live frame");
+        assert_eq!(composed.height, 640);
+        assert!(composed.pointer_to_device(0.5, 0.5).is_some());
     }
 }

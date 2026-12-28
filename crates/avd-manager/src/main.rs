@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{App, AppSpec, Latest, Pixels, TextEdit, Tx, Waker};
 
@@ -18,7 +18,7 @@ use avd_core::device;
 use avd_core::packages;
 use avd_core::sdk::Sdk;
 use avd_core::setup;
-use avd_core::skin::{Skin, SkinLayout};
+use avd_core::skin::{Skin, SkinLayout, SkinRenderer};
 
 pub const REFRESH_SECS: f64 = 2.0;
 
@@ -273,6 +273,10 @@ pub enum ControlCmd {
     },
     /// Open the emulator's own Extended Controls window (the Android Studio dialog) over gRPC.
     ExtendedControls,
+    /// Raw touch events on the device screen (used for taps and drags from the preview).
+    TouchDown(i32, i32),
+    TouchMove(i32, i32),
+    TouchUp(i32, i32),
 }
 
 pub struct PairForm {
@@ -334,6 +338,8 @@ pub struct State {
     pub starting: Vec<(String, std::time::Instant)>,
     /// AVD to open the control page for once it finishes booting.
     pub pending_control: Option<String>,
+    /// Whether a pointer gesture on the live preview has started a device touch.
+    pub preview_touch_active: bool,
 
     pub pair: Option<PairForm>,
     pub pair_action: Latest<Result<String, String>>,
@@ -402,6 +408,7 @@ impl Default for State {
             control: None,
             starting: Vec::new(),
             pending_control: None,
+            preview_touch_active: false,
             pair: None,
             pair_action: Latest::default(),
             setup_job: None,
@@ -553,6 +560,111 @@ pub fn map_composed_pointer(
     ))
 }
 
+/// Like [`map_composed_pointer`], but clamps a drag outside the screen rectangle to its edge so
+/// an active touch always receives its release.
+pub fn map_composed_pointer_clamped(
+    nx: f32,
+    ny: f32,
+    screen_rect: (f32, f32, f32, f32),
+    device: (u32, u32),
+) -> Option<(i32, i32)> {
+    let (rx, ry, rw, rh) = screen_rect;
+    if rw <= 0.0 || rh <= 0.0 || device.0 == 0 || device.1 == 0 {
+        return None;
+    }
+    let u = ((nx - rx) / rw).clamp(0.0, 1.0);
+    let v = ((ny - ry) / rh).clamp(0.0, 1.0);
+    Some((
+        (u * (device.0 - 1) as f32).round() as i32,
+        (v * (device.1 - 1) as f32).round() as i32,
+    ))
+}
+
+struct ComposeState {
+    skin_dir: Option<PathBuf>,
+    renderer: Option<SkinRenderer>,
+    skin_device: (u32, u32),
+}
+
+impl ComposeState {
+    fn compose(&mut self, raw: &device::RawFrame, height: u32) -> Result<Composed, String> {
+        if let Some(dir) = &self.skin_dir {
+            let orientation_changed = self.skin_device != (0, 0)
+                && ((self.skin_device.0 > self.skin_device.1) != (raw.width > raw.height));
+            if self.renderer.is_none() || orientation_changed {
+                match Skin::load(dir, (raw.width, raw.height)) {
+                    Ok(skin) => {
+                        self.renderer = Some(SkinRenderer::new(skin));
+                        self.skin_device = (raw.width, raw.height);
+                    }
+                    Err(_) => self.renderer = None,
+                }
+            }
+            if let Some(renderer) = self.renderer.as_mut()
+                && let Ok(composed) = renderer.render(raw, height)
+            {
+                return Ok((
+                    composed.width,
+                    composed.height,
+                    composed.rgba,
+                    composed.screen_rect,
+                ));
+            }
+        }
+        fallback_compose(raw, height)
+    }
+}
+
+fn publish_screen(
+    compose: &mut ComposeState,
+    raw: &device::RawFrame,
+    height: u32,
+    tx: &Sender<FrameMsg>,
+    waker: &Option<Waker>,
+) -> Result<(), ()> {
+    match compose.compose(raw, height) {
+        Ok((width, height, rgba, screen_rect)) => {
+            let message = FrameMsg::Frame {
+                width,
+                height,
+                rgba,
+                device: (raw.width, raw.height),
+                screen_rect,
+            };
+            if tx.send(message).is_err() {
+                return Err(());
+            }
+            if let Some(wake) = waker {
+                wake();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = tx.send(FrameMsg::Error(error));
+            if let Some(wake) = waker {
+                wake();
+            }
+            Err(())
+        }
+    }
+}
+
+fn wait_for_nudge(nudge: &Arc<(Mutex<bool>, Condvar)>, stop: &AtomicBool, timeout: Duration) {
+    if timeout.is_zero() {
+        return;
+    }
+    let (lock, cv) = &**nudge;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut guard, _) = cv
+        .wait_timeout_while(guard, timeout, |flag| {
+            !*flag && !stop.load(Ordering::Relaxed)
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        *guard = false;
+    }
+}
+
 type Composed = (u32, u32, Vec<u8>, (f32, f32, f32, f32));
 
 fn fallback_compose(raw: &device::RawFrame, target_height: u32) -> Result<Composed, String> {
@@ -639,6 +751,7 @@ pub fn open_control(s: &mut State, key: &str) {
     } else {
         String::new()
     };
+    s.preview_touch_active = false;
     let (tx, rx) = mpsc::channel::<FrameMsg>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -646,65 +759,80 @@ pub fn open_control(s: &mut State, key: &str) {
     let nudge: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
     let waker = s.waker.clone();
 
-    // Capture thread: raw screenshots, composited into the device bezel (when available).
+    // Capture thread: fast live frames over the emulator's gRPC endpoint (the same channel
+    // Android Studio uses), with an adb screencap fallback for physical devices and emulators
+    // started without gRPC.
     {
         let stop = stop.clone();
         let waker = waker.clone();
         let tx = tx.clone();
         let sdk = sdk.clone();
         let serial = serial.clone();
+        let avd_name = avd_name.clone();
         let target_height = target_height.clone();
         let nudge = nudge.clone();
         let skin_dir = skin_dir.clone();
         std::thread::spawn(move || {
-            let mut skin: Option<Skin> = None;
-            let mut skin_device: (u32, u32) = (0, 0);
+            let mut compose = ComposeState {
+                skin_dir,
+                renderer: None,
+                skin_device: (0, 0),
+            };
+            if !avd_name.is_empty()
+                && let Ok(client) =
+                    avd_core::emulator_grpc::EmulatorClient::connect(&sdk, &avd_name, &serial)
+            {
+                let mut last: Option<(u32, u32, Vec<u8>, u32)> = None;
+                let mut errors = 0u8;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let started = Instant::now();
+                    match client.screenshot() {
+                        Ok(raw) => {
+                            errors = 0;
+                            let height = target_height.load(Ordering::Relaxed).max(120);
+                            let same = last.as_ref().is_some_and(|(w, h, rgba, last_h)| {
+                                *last_h == height
+                                    && *w == raw.width
+                                    && *h == raw.height
+                                    && *rgba == raw.rgba
+                            });
+                            if !same {
+                                if publish_screen(&mut compose, &raw, height, &tx, &waker).is_err()
+                                {
+                                    return;
+                                }
+                                last = Some((raw.width, raw.height, raw.rgba, height));
+                            }
+                            let period = if same {
+                                Duration::from_millis(55)
+                            } else {
+                                Duration::from_millis(35)
+                            };
+                            wait_for_nudge(&nudge, &stop, period.saturating_sub(started.elapsed()));
+                        }
+                        Err(_) => {
+                            errors += 1;
+                            if errors >= 3 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                    }
+                }
+            }
+            // adb screencap fallback (about once a second).
             loop {
                 if stop.load(Ordering::Relaxed) {
-                    break;
+                    return;
                 }
                 match device::screenshot_raw(&sdk, &serial) {
                     Ok(raw) => {
                         let height = target_height.load(Ordering::Relaxed).max(120);
-                        let composed = if let Some(dir) = &skin_dir {
-                            let orientation_changed = skin_device != (0, 0)
-                                && ((skin_device.0 > skin_device.1) != (raw.width > raw.height));
-                            if skin.is_none() || orientation_changed {
-                                skin = Skin::load(dir, (raw.width, raw.height)).ok();
-                                skin_device = (raw.width, raw.height);
-                            }
-                            match &skin {
-                                Some(skin) => skin
-                                    .compose(&raw, height)
-                                    .map(|c| (c.width, c.height, c.rgba, c.screen_rect)),
-                                None => fallback_compose(&raw, height),
-                            }
-                        } else {
-                            fallback_compose(&raw, height)
-                        };
-                        match composed {
-                            Ok((width, height, rgba, screen_rect)) => {
-                                let message = FrameMsg::Frame {
-                                    width,
-                                    height,
-                                    rgba,
-                                    device: (raw.width, raw.height),
-                                    screen_rect,
-                                };
-                                if tx.send(message).is_err() {
-                                    break;
-                                }
-                                if let Some(wake) = &waker {
-                                    wake();
-                                }
-                            }
-                            Err(error) => {
-                                let _ = tx.send(FrameMsg::Error(error));
-                                if let Some(wake) = &waker {
-                                    wake();
-                                }
-                                break;
-                            }
+                        if publish_screen(&mut compose, &raw, height, &tx, &waker).is_err() {
+                            return;
                         }
                     }
                     Err(_) => {
@@ -720,15 +848,8 @@ pub fn open_control(s: &mut State, key: &str) {
                         continue;
                     }
                 }
-                // Rest briefly; an input command nudges the capture to start a fresh frame at once.
-                let (lock, cv) = &*nudge;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (mut guard, _) = cv
-                    .wait_timeout(guard, Duration::from_millis(110))
-                    .unwrap_or_else(|e| e.into_inner());
-                if *guard {
-                    *guard = false;
-                }
+                // Rest briefly; an input command nudges the capture to start a fresh frame.
+                wait_for_nudge(&nudge, &stop, Duration::from_millis(110));
             }
         });
     }
@@ -744,6 +865,11 @@ pub fn open_control(s: &mut State, key: &str) {
         let waker = waker.clone();
         std::thread::spawn(move || {
             let mut session: Option<device::InputSession> = None;
+            let mut grpc_client: Option<avd_core::emulator_grpc::EmulatorClient> = None;
+            let mut touch_active = false;
+            let mut touch_start = (0i32, 0i32);
+            let mut touch_via_grpc = false;
+            let mut touch_started = Instant::now();
             while let Ok(cmd) = cmd_rx.recv() {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -794,6 +920,74 @@ pub fn open_control(s: &mut State, key: &str) {
                             &sdk, &avd_name, &serial, 0,
                         ) {
                             notice = Some((error, true));
+                        }
+                    }
+                    ControlCmd::TouchDown(x, y) => {
+                        touch_active = true;
+                        touch_start = (*x, *y);
+                        touch_via_grpc = false;
+                        touch_started = Instant::now();
+                        if grpc_client.is_none() && !avd_name.is_empty() {
+                            grpc_client = avd_core::emulator_grpc::EmulatorClient::connect(
+                                &sdk, &avd_name, &serial,
+                            )
+                            .ok();
+                        }
+                        if let Some(client) = grpc_client.as_ref() {
+                            if client.send_touch(*x, *y, true).is_ok() {
+                                touch_via_grpc = true;
+                            } else {
+                                grpc_client = None;
+                            }
+                        }
+                        capture_now = true;
+                    }
+                    ControlCmd::TouchMove(x, y) => {
+                        if touch_active {
+                            if touch_via_grpc
+                                && let Some(client) = grpc_client.as_ref()
+                                && client.send_touch(*x, *y, true).is_err()
+                            {
+                                grpc_client = None;
+                                touch_via_grpc = false;
+                            }
+                            capture_now = true;
+                        }
+                    }
+                    ControlCmd::TouchUp(x, y) => {
+                        if touch_active {
+                            let (sx, sy) = touch_start;
+                            let moved = (*x - sx).abs().max(*y - sy).abs();
+                            if touch_via_grpc {
+                                if let Some(client) = grpc_client.as_ref() {
+                                    if client.send_touch(*x, *y, false).is_err() {
+                                        grpc_client = None;
+                                        let ms = (touch_started.elapsed().as_millis() as u64)
+                                            .clamp(50, 1200);
+                                        if let Err(error) =
+                                            device::input_swipe(&sdk, &serial, sx, sy, *x, *y, ms)
+                                        {
+                                            notice = Some((format!("Input failed: {error}"), true));
+                                        }
+                                    }
+                                } else if let Err(error) = device::input_tap(&sdk, &serial, *x, *y)
+                                {
+                                    notice = Some((format!("Input failed: {error}"), true));
+                                }
+                            } else {
+                                let result = if moved <= 6 {
+                                    device::input_tap(&sdk, &serial, *x, *y)
+                                } else {
+                                    let ms = (touch_started.elapsed().as_millis() as u64)
+                                        .clamp(50, 1200);
+                                    device::input_swipe(&sdk, &serial, sx, sy, *x, *y, ms)
+                                };
+                                if let Err(error) = result {
+                                    notice = Some((format!("Input failed: {error}"), true));
+                                }
+                            }
+                            touch_active = false;
+                            capture_now = true;
                         }
                     }
                     ControlCmd::Tap(..)
@@ -899,6 +1093,7 @@ pub fn close_control(s: &mut State) {
     if let Some(control) = s.control.take() {
         control.stop.store(true, Ordering::Relaxed);
     }
+    s.preview_touch_active = false;
     request_refresh(s);
 }
 
