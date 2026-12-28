@@ -1561,7 +1561,6 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
             })))
         }
         "avd_create" => {
-            let sdk = host.sdk()?;
             let request = CreateAvd {
                 name: req_str(args, "name")?,
                 image: req_str(args, "image")?,
@@ -1570,6 +1569,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 cores: opt_u32(args, "cores"),
                 disk_gb: opt_u32(args, "disk_gb"),
             };
+            let sdk = host.sdk()?;
             let created = avd::create_avd(&sdk, &request)?;
             let running = device::running_emulators(&sdk);
             Ok(Outcome::json(json!({

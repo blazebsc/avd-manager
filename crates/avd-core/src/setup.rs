@@ -1003,6 +1003,7 @@ mod tests {
     fn picks_a_google_apis_image_for_this_host() {
         let tmp = std::env::temp_dir().join(format!("avd-core-setup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
+        let abi = packages::host_abi();
         for path in [
             format!("emulator/{}", sdk::host_exe("emulator")),
             format!("platform-tools/{}", sdk::host_exe("adb")),
@@ -1014,9 +1015,9 @@ mod tests {
                 "cmdline-tools/latest/bin/{}",
                 sdk::tool_names("avdmanager")[0]
             ),
-            "system-images/android-35/android-tv/x86_64/system.img".to_string(),
-            "system-images/android-36/google_apis/x86_64/system.img".to_string(),
-            "system-images/android-34/google_apis/x86_64/system.img".to_string(),
+            format!("system-images/android-35/android-tv/{abi}/system.img"),
+            format!("system-images/android-36/google_apis/{abi}/system.img"),
+            format!("system-images/android-34/google_apis/{abi}/system.img"),
         ] {
             let full = tmp.join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
@@ -1024,9 +1025,7 @@ mod tests {
         }
         let sdk = Sdk::from_root(&tmp).unwrap();
         let image = pick_installed_image(&sdk).unwrap();
-        if packages::host_abi() == "x86_64" {
-            assert_eq!(image, "system-images;android-36;google_apis;x86_64");
-        }
+        assert_eq!(image, format!("system-images;android-36;google_apis;{abi}"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
