@@ -493,6 +493,78 @@ fn blend_pixel(canvas: &mut [u8], offset: usize, rgba: [u8; 4]) {
     }
 }
 
+/// Some Wear OS round skins ship a square plate of dark background pixels around the circular
+/// watch bezel (e.g. `wearos_small_round/device_bezel.png`). In the emulator that plate is just
+/// the window backdrop; trim it to the circular watch so previews show a round watch instead of
+/// a large dark square.
+fn has_round_watch_plate(background: &RgbaImage) -> bool {
+    let (w, h) = background.dimensions();
+    if w != h || w == 0 {
+        return false;
+    }
+    let corners = [
+        background.get_pixel(0, 0),
+        background.get_pixel(w - 1, 0),
+        background.get_pixel(0, h - 1),
+        background.get_pixel(w - 1, h - 1),
+    ];
+    let base = corners[0].0;
+    corners.iter().all(|c| {
+        let [r, g, b, a] = c.0;
+        a > 200
+            && r.max(g).max(b) <= 90
+            && r.abs_diff(base[0]) <= 6
+            && g.abs_diff(base[1]) <= 6
+            && b.abs_diff(base[2]) <= 6
+    })
+}
+
+fn trim_round_watch_plate(background: &mut RgbaImage) {
+    let (w, h) = background.dimensions();
+    let base = background.get_pixel(0, 0).0;
+    let cx = (w as f32 - 1.0) / 2.0;
+    let cy = (h as f32 - 1.0) / 2.0;
+    let mut r_outer = 0.0f32;
+    for y in 0..h {
+        for x in 0..w {
+            let p = background.get_pixel(x, y).0;
+            if p[3] < 10 {
+                continue;
+            }
+            let diff = p[0]
+                .abs_diff(base[0])
+                .max(p[1].abs_diff(base[1]))
+                .max(p[2].abs_diff(base[2]));
+            if diff > 4 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let r = (dx * dx + dy * dy).sqrt();
+                if r > r_outer {
+                    r_outer = r;
+                }
+            }
+        }
+    }
+    if r_outer <= 0.0 {
+        return;
+    }
+    let cutoff = r_outer + 1.0;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r >= cutoff {
+                background.get_pixel_mut(x, y).0 = [0, 0, 0, 0];
+            } else if r > cutoff - 1.0 {
+                let p = background.get_pixel_mut(x, y);
+                let fade = (cutoff - r).clamp(0.0, 1.0);
+                p.0[3] = (p.0[3] as f32 * fade).round() as u8;
+            }
+        }
+    }
+}
+
 fn load_rgba(path: &Path) -> Result<RgbaImage, String> {
     let image = image::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(image.to_rgba8())
@@ -502,18 +574,19 @@ impl Skin {
     /// Load a skin directory for a screen of `device_size`. Layouts with several orientations
     /// prefer the block matching the device orientation.
     pub fn load(dir: &Path, device_size: (u32, u32)) -> Result<Skin, String> {
-        let layout = SkinLayout::parse(dir, device_size.0 > device_size.1)?;
+        let mut layout = SkinLayout::parse(dir, device_size.0 > device_size.1)?;
         let background = load_rgba(&layout.background)?;
-        let background = if background.dimensions() != (layout.layout_width, layout.layout_height) {
-            image::imageops::resize(
-                &background,
-                layout.layout_width,
-                layout.layout_height,
-                FilterType::Triangle,
-            )
-        } else {
-            background
-        };
+        let mut background =
+            if background.dimensions() != (layout.layout_width, layout.layout_height) {
+                image::imageops::resize(
+                    &background,
+                    layout.layout_width,
+                    layout.layout_height,
+                    FilterType::Triangle,
+                )
+            } else {
+                background
+            };
         let foreground = match &layout.foreground {
             Some(path) if path.is_file() => {
                 let mask = load_rgba(path)?;
@@ -532,6 +605,13 @@ impl Skin {
             }
             _ => None,
         };
+        let round_watch = layout.display_width == layout.display_height
+            && foreground.is_some()
+            && has_round_watch_plate(&background);
+        if round_watch {
+            layout.corner_radius = layout.display_width / 2;
+            trim_round_watch_plate(&mut background);
+        }
         Ok(Skin {
             layout,
             background,
@@ -1025,10 +1105,19 @@ layouts {
         let raw = client.screenshot().expect("gRPC screenshot");
         assert!(raw.width > 0 && raw.height > 0);
         assert_eq!(raw.rgba.len(), raw.width as usize * raw.height as usize * 4);
-        let skin = Skin::load(&sdk.root.join("skins/pixel_10"), (raw.width, raw.height)).unwrap();
+        let skin_name = std::env::var("AVD_TEST_SKIN").unwrap_or_else(|_| "pixel_10".to_string());
+        let skin = Skin::load(
+            &sdk.root.join("skins").join(&skin_name),
+            (raw.width, raw.height),
+        )
+        .unwrap();
         let mut renderer = SkinRenderer::new(skin);
-        let composed = renderer.render(&raw, 1322).expect("render live frame");
-        assert_eq!(composed.height, 1322);
+        let height = std::env::var("AVD_TEST_HEIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1322);
+        let composed = renderer.render(&raw, height).expect("render live frame");
+        assert_eq!(composed.height, height);
         assert!(composed.pointer_to_device(0.5, 0.5).is_some());
         image::RgbaImage::from_raw(composed.width, composed.height, composed.rgba.clone())
             .unwrap()
@@ -1112,5 +1201,35 @@ layouts {
         assert_eq!(canvas[12], 128);
         assert_eq!(canvas[13], 0);
         assert_eq!(canvas[15], 255);
+    }
+
+    #[test]
+    fn round_watch_plate_is_trimmed_to_a_circle() {
+        let mut img = image::RgbaImage::from_pixel(80, 80, image::Rgba([32, 32, 32, 255]));
+        for y in 0..80 {
+            for x in 0..80 {
+                let dx = x as f32 - 39.5;
+                let dy = y as f32 - 39.5;
+                let r = (dx * dx + dy * dy).sqrt();
+                if r < 20.0 {
+                    img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+                } else if r < 34.0 {
+                    img.put_pixel(x, y, image::Rgba([70, 70, 70, 255]));
+                }
+            }
+        }
+        assert!(has_round_watch_plate(&img));
+        trim_round_watch_plate(&mut img);
+        assert_eq!(img.get_pixel(0, 0).0[3], 0, "corner plate is removed");
+        assert_eq!(
+            img.get_pixel(40, 40).0[3],
+            0,
+            "screen hole stays transparent"
+        );
+        assert_eq!(img.get_pixel(40, 10).0[3], 255, "bezel ring is kept");
+        let square = image::RgbaImage::from_pixel(80, 80, image::Rgba([32, 32, 32, 255]));
+        assert!(has_round_watch_plate(&square));
+        let transparent_corner = image::RgbaImage::from_pixel(80, 80, image::Rgba([0, 0, 0, 0]));
+        assert!(!has_round_watch_plate(&transparent_corner));
     }
 }

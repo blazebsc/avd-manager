@@ -12,6 +12,7 @@ pub mod packages;
 pub mod sdk;
 pub mod setup;
 pub mod skin;
+pub mod wear;
 
 pub use apk::{ApkInfo, apk_info};
 pub use avd::{Avd, CreateAvd, LaunchOptions};

@@ -307,6 +307,27 @@ pub struct PairForm {
     pub busy: bool,
 }
 
+/// Dialog state for pairing a Wear OS device with a phone (Android Studio's Pair Wearable).
+pub struct WearPairForm {
+    pub phone: Option<String>,
+    pub wear: Option<String>,
+    pub error: Option<String>,
+    pub status: Option<String>,
+    pub busy: bool,
+}
+
+/// One selectable device in the Wear pairing dialog.
+#[derive(Clone, Debug)]
+pub struct WearChoice {
+    pub key: String,
+    pub label: String,
+    pub detail: String,
+    pub is_wear: bool,
+    pub online: bool,
+    pub avd: Option<String>,
+    pub serial: Option<String>,
+}
+
 /// Live screen preview and controls for one running emulator or physical device.
 pub struct Control {
     pub avd: String,
@@ -354,18 +375,25 @@ pub struct State {
     pub env: Option<setup::EnvReport>,
     pub env_loader: Latest<setup::EnvReport>,
 
-    pub control: Option<Control>,
+    /// Live preview/input sessions, one per open device (full control page and/or multi-view tiles).
+    pub controls: Vec<Control>,
+    /// Device key (AVD name or adb serial) shown in the full control page.
+    pub open_control: Option<String>,
+    /// Grid page showing all AVDs at once, with live interactive tiles for running emulators.
+    pub multi_view: bool,
     /// AVDs we asked to start and have not seen finish booting yet: (name, when requested).
     pub starting: Vec<(String, std::time::Instant)>,
     /// AVD to open the control page for once it finishes booting.
     pub pending_control: Option<String>,
-    /// Whether a pointer gesture on the live preview has started a device touch.
-    pub preview_touch_active: bool,
+    /// Device key whose live preview has an active pointer/touch gesture.
+    pub preview_touch: Option<String>,
     /// Preview compositing resolution (Auto follows the display scale).
     pub preview_quality: PreviewQuality,
 
     pub pair: Option<PairForm>,
     pub pair_action: Latest<Result<String, String>>,
+    pub wear_pair: Option<WearPairForm>,
+    pub wear_pair_action: Latest<Result<String, String>>,
 
     pub setup_job: Option<SetupJob>,
 
@@ -395,6 +423,25 @@ pub struct State {
 }
 
 impl State {
+    pub fn control(&self, key: &str) -> Option<&Control> {
+        self.controls.iter().find(|c| c.avd == key)
+    }
+
+    pub fn control_mut(&mut self, key: &str) -> Option<&mut Control> {
+        self.controls.iter_mut().find(|c| c.avd == key)
+    }
+
+    pub fn active_control(&self) -> Option<&Control> {
+        self.open_control
+            .as_deref()
+            .and_then(|key| self.control(key))
+    }
+
+    pub fn active_control_mut(&mut self) -> Option<&mut Control> {
+        let key = self.open_control.clone()?;
+        self.controls.iter_mut().find(|c| c.avd == key)
+    }
+
     fn mark_starting(&mut self, name: &str) {
         if !self.starting.iter().any(|(existing, _)| existing == name) {
             self.starting
@@ -428,13 +475,17 @@ impl Default for State {
             waker: None,
             env: None,
             env_loader: Latest::default(),
-            control: None,
+            controls: Vec::new(),
+            open_control: None,
+            multi_view: false,
             starting: Vec::new(),
             pending_control: None,
-            preview_touch_active: false,
+            preview_touch: None,
             preview_quality: PreviewQuality::Auto,
             pair: None,
             pair_action: Latest::default(),
+            wear_pair: None,
+            wear_pair_action: Latest::default(),
             setup_job: None,
             action: Latest::default(),
             form: None,
@@ -714,7 +765,13 @@ fn fallback_compose(raw: &device::RawFrame, target_height: u32) -> Result<Compos
     ))
 }
 
-pub fn open_control(s: &mut State, key: &str) {
+fn ensure_control(s: &mut State, key: &str) -> bool {
+    if s.control(key)
+        .is_some_and(|control| !control.stop.load(Ordering::Relaxed))
+    {
+        return true;
+    }
+    s.controls.retain(|control| control.avd != key);
     // Physical phones work with just adb; keep the control page reachable even when the SDK
     // tools are not installed in the usual place (the UI only offers Control when a device is
     // listed, and a missing SDK shows the setup checklist instead).
@@ -729,7 +786,9 @@ pub fn open_control(s: &mut State, key: &str) {
             root,
         }
     });
-    let Some(data) = s.data.as_ref() else { return };
+    let Some(data) = s.data.as_ref() else {
+        return false;
+    };
     let (serial, display) = if let Some(running) = data.running.iter().find(|r| r.avd == key) {
         let display = data
             .avds
@@ -749,7 +808,7 @@ pub fn open_control(s: &mut State, key: &str) {
                 )),
                 true,
             );
-            return;
+            return false;
         }
         let display = adb
             .model
@@ -764,7 +823,7 @@ pub fn open_control(s: &mut State, key: &str) {
             Some(format!("Start \"{key}\" or connect the device again.")),
             true,
         );
-        return;
+        return false;
     };
     let is_emulator = data.running.iter().any(|r| r.avd == key);
     let skin_dir = if is_emulator {
@@ -782,7 +841,6 @@ pub fn open_control(s: &mut State, key: &str) {
     } else {
         String::new()
     };
-    s.preview_touch_active = false;
     let (tx, rx) = mpsc::channel::<FrameMsg>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -818,6 +876,7 @@ pub fn open_control(s: &mut State, key: &str) {
                 // After input, poll a few times 10 ms apart so the first post-input frame is
                 // picked up as soon as the emulator draws it instead of waiting an idle period.
                 let mut fast_polls = 0u8;
+                let mut idle_polls = 0u8;
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -840,13 +899,23 @@ pub fn open_control(s: &mut State, key: &str) {
                                 }
                                 last = Some((raw.width, raw.height, raw.rgba, height));
                                 fast_polls = 0;
+                                idle_polls = 0;
                             }
                             let period = if same {
                                 if fast_polls > 0 {
                                     fast_polls -= 1;
                                     Duration::from_millis(10)
                                 } else {
-                                    Duration::from_millis(55)
+                                    idle_polls = idle_polls.saturating_add(1);
+                                    if idle_polls <= 2 {
+                                        Duration::from_millis(55)
+                                    } else if idle_polls <= 6 {
+                                        Duration::from_millis(90)
+                                    } else {
+                                        // Several emulators can stream at once; back off polls
+                                        // while a screen is static and wake instantly on input.
+                                        Duration::from_millis(130)
+                                    }
                                 }
                             } else {
                                 Duration::from_millis(32)
@@ -857,6 +926,7 @@ pub fn open_control(s: &mut State, key: &str) {
                                 period.saturating_sub(started.elapsed()),
                             ) {
                                 fast_polls = 5;
+                                idle_polls = 0;
                             }
                         }
                         Err(_) => {
@@ -1122,7 +1192,7 @@ pub fn open_control(s: &mut State, key: &str) {
         });
     }
 
-    s.control = Some(Control {
+    s.controls.push(Control {
         avd: key.to_string(),
         display,
         serial,
@@ -1138,20 +1208,94 @@ pub fn open_control(s: &mut State, key: &str) {
         missed: 0,
         text: TextEdit::default(),
     });
+    true
 }
 
-pub fn close_control(s: &mut State) {
-    if let Some(control) = s.control.take() {
-        control.stop.store(true, Ordering::Relaxed);
+/// Open the full control page for a device, starting its live session if needed.
+pub fn open_control(s: &mut State, key: &str) {
+    if ensure_control(s, key) {
+        s.open_control = Some(key.to_string());
+        s.preview_touch = None;
     }
-    s.preview_touch_active = false;
+}
+
+/// Leave the full control page. Returns to the multi-view grid when it was opened from there.
+pub fn close_control(s: &mut State) {
+    s.open_control = None;
+    s.preview_touch = None;
+    if s.multi_view {
+        // Drop sessions that died on the full page so the grid can start them again.
+        let existing = std::mem::take(&mut s.controls);
+        for control in existing {
+            if !control.stop.load(Ordering::Relaxed) {
+                s.controls.push(control);
+            }
+        }
+        ensure_multi_controls(s);
+    } else {
+        stop_all_controls(s);
+    }
     request_refresh(s);
 }
 
-/// Queue an input command for the control page's input worker (processed in order).
-pub fn control_command(s: &mut State, cmd: ControlCmd) {
-    if let Some(control) = &s.control {
+fn stop_all_controls(s: &mut State) {
+    for control in s.controls.drain(..) {
+        control.stop.store(true, Ordering::Relaxed);
+    }
+    s.preview_touch = None;
+}
+
+/// Show the grid of every AVD, with live sessions for running emulators.
+pub fn open_multi(s: &mut State) {
+    s.multi_view = true;
+    s.open_control = None;
+    s.preview_touch = None;
+    ensure_multi_controls(s);
+    request_refresh(s);
+}
+
+/// Leave the multi-view grid, stopping its live sessions.
+pub fn close_multi(s: &mut State) {
+    s.multi_view = false;
+    s.open_control = None;
+    stop_all_controls(s);
+    request_refresh(s);
+}
+
+/// Ensure each running AVD has a live capture/input session while multi-view is open.
+pub fn ensure_multi_controls(s: &mut State) {
+    if !s.multi_view {
+        return;
+    }
+    let running: Vec<String> = s
+        .data
+        .as_ref()
+        .map(|data| {
+            data.running
+                .iter()
+                .filter(|r| data.avds.iter().any(|a| a.name == r.avd))
+                .map(|r| r.avd.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for name in running {
+        if s.control(&name).is_none() {
+            ensure_control(s, &name);
+        }
+    }
+}
+
+/// Queue an input command for one device's input worker (processed in order).
+pub fn control_command_for(s: &mut State, key: &str, cmd: ControlCmd) {
+    if let Some(control) = s.control(key) {
         let _ = control.commands.send(cmd);
+    }
+}
+
+/// Queue an input command for the full control page's input worker.
+pub fn control_command(s: &mut State, cmd: ControlCmd) {
+    if let Some(key) = s.open_control.clone() {
+        control_command_for(s, &key, cmd);
     }
 }
 
@@ -1159,11 +1303,8 @@ pub fn control_rotate(s: &mut State) {
     control_command(s, ControlCmd::Rotate);
 }
 
-pub fn control_screenshot(s: &mut State) {
-    let Some(control) = &s.control else { return };
-    let key: String = control
-        .avd
-        .chars()
+fn control_key_path(key: &str) -> String {
+    key.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -1171,9 +1312,15 @@ pub fn control_screenshot(s: &mut State) {
                 '_'
             }
         })
-        .collect();
-    let path = std::env::temp_dir().join(format!("avd-{key}-screen.png"));
-    control_command(s, ControlCmd::Screenshot { path });
+        .collect()
+}
+
+pub fn control_screenshot(s: &mut State) {
+    let Some(key) = s.open_control.clone() else {
+        return;
+    };
+    let path = std::env::temp_dir().join(format!("avd-{}-screen.png", control_key_path(&key)));
+    control_command_for(s, &key, ControlCmd::Screenshot { path });
 }
 
 pub fn control_rotate_left(s: &mut State) {
@@ -1186,13 +1333,21 @@ pub fn control_extended_controls(s: &mut State) {
     control_command(s, ControlCmd::ExtendedControls);
 }
 
+pub fn control_extended_controls_for(s: &mut State, key: &str) {
+    control_command_for(s, key, ControlCmd::ExtendedControls);
+}
+
 pub fn control_key(s: &mut State, key: &str) {
     control_command(s, ControlCmd::Key(key.to_string()));
 }
 
 pub fn control_scroll(s: &mut State, down: bool) {
-    let Some(control) = &s.control else { return };
-    let (dw, dh) = control.device_size;
+    let Some(key) = s.open_control.clone() else {
+        return;
+    };
+    let Some((dw, dh)) = s.control(&key).map(|c| c.device_size) else {
+        return;
+    };
     if dw == 0 || dh == 0 {
         return;
     }
@@ -1200,8 +1355,9 @@ pub fn control_scroll(s: &mut State, down: bool) {
     let upper = (dh as f32 * 0.28) as i32;
     let lower = (dh as f32 * 0.72) as i32;
     let (y1, y2) = if down { (lower, upper) } else { (upper, lower) };
-    control_command(
+    control_command_for(
         s,
+        &key,
         ControlCmd::Swipe {
             x1: cx,
             y1,
@@ -1213,7 +1369,10 @@ pub fn control_scroll(s: &mut State, down: bool) {
 }
 
 pub fn send_control_text(s: &mut State, enter: bool) {
-    let Some(control) = s.control.as_mut() else {
+    let Some(key) = s.open_control.clone() else {
+        return;
+    };
+    let Some(control) = s.control_mut(&key) else {
         return;
     };
     let text = control.text.text.clone();
@@ -1222,9 +1381,9 @@ pub fn send_control_text(s: &mut State, enter: bool) {
     }
     control.text = TextEdit::default();
     if text.is_empty() {
-        control_command(s, ControlCmd::Key("enter".into()));
+        control_command_for(s, &key, ControlCmd::Key("enter".into()));
     } else {
-        control_command(s, ControlCmd::Type { text, enter });
+        control_command_for(s, &key, ControlCmd::Type { text, enter });
     }
 }
 
@@ -1345,6 +1504,164 @@ pub fn submit_pair(s: &mut State, pair: bool) {
                 Ok(output)
             }
         });
+}
+
+// ---------------------------------------------------------------- Wear OS pairing
+
+pub fn wear_choices(s: &State) -> Vec<WearChoice> {
+    let Some(data) = s.data.as_ref() else {
+        return Vec::new();
+    };
+    let mut choices = Vec::new();
+    for a in &data.avds {
+        let is_wear = avd_core::wear::avd_is_wear(a);
+        let running_serial = data
+            .running
+            .iter()
+            .find(|r| r.avd == a.name)
+            .map(|r| r.serial.clone());
+        let online = running_serial.as_ref().is_some_and(|serial| {
+            data.adb
+                .iter()
+                .any(|d| d.serial == *serial && d.state == "device")
+        });
+        let (key, detail) = if online {
+            let serial = running_serial.clone().unwrap_or_default();
+            (serial.clone(), format!("Emulator · {serial}"))
+        } else {
+            (a.name.clone(), "AVD · starts automatically".to_string())
+        };
+        choices.push(WearChoice {
+            key,
+            label: a.display_name.clone(),
+            detail,
+            is_wear,
+            online,
+            avd: Some(a.name.clone()),
+            serial: running_serial,
+        });
+    }
+    for d in &data.adb {
+        if d.kind == "emulator" || d.state != "device" {
+            continue;
+        }
+        let label = d
+            .model
+            .clone()
+            .map(|m| m.replace('_', " "))
+            .unwrap_or_else(|| d.serial.clone());
+        let detail = format!(
+            "{} · {}",
+            if d.kind == "network" { "Wi-Fi" } else { "USB" },
+            d.serial
+        );
+        choices.push(WearChoice {
+            key: d.serial.clone(),
+            label,
+            detail,
+            is_wear: avd_core::wear::adb_model_looks_wear(d),
+            online: true,
+            avd: None,
+            serial: Some(d.serial.clone()),
+        });
+    }
+    choices.sort_by(|a, b| a.is_wear.cmp(&b.is_wear).then(a.label.cmp(&b.label)));
+    choices
+}
+
+pub fn open_wear_pair(s: &mut State) {
+    s.wear_pair = Some(WearPairForm {
+        phone: None,
+        wear: None,
+        error: None,
+        status: None,
+        busy: false,
+    });
+}
+
+pub fn close_wear_pair(s: &mut State) {
+    if s.wear_pair.as_ref().is_some_and(|form| !form.busy) {
+        s.wear_pair = None;
+    }
+}
+
+pub fn submit_wear_pair(s: &mut State) {
+    let Some((phone_key, wear_key)) = s.wear_pair.as_ref().and_then(|form| {
+        if form.busy {
+            None
+        } else {
+            Some((form.phone.clone(), form.wear.clone()))
+        }
+    }) else {
+        return;
+    };
+    let (Some(phone_key), Some(wear_key)) = (phone_key, wear_key) else {
+        if let Some(form) = s.wear_pair.as_mut() {
+            form.error = Some("Choose a phone and a Wear device first.".into());
+        }
+        return;
+    };
+    let choices = wear_choices(s);
+    let phone = choices
+        .iter()
+        .find(|choice| choice.key == phone_key && !choice.is_wear)
+        .cloned();
+    let wear = choices
+        .iter()
+        .find(|choice| choice.key == wear_key && choice.is_wear)
+        .cloned();
+    let (Some(phone), Some(wear)) = (phone, wear) else {
+        if let Some(form) = s.wear_pair.as_mut() {
+            form.error = Some("The selected device is no longer available.".into());
+        }
+        return;
+    };
+    let Some(form) = s.wear_pair.as_mut() else {
+        return;
+    };
+    form.busy = true;
+    form.error = None;
+    form.status = Some("Starting devices and pairing…".into());
+    s.wear_pair_action.request((phone, wear), |(phone, wear)| {
+        let sdk = Sdk::discover().ok_or_else(|| view::SDK_MISSING.to_string())?;
+        let resolve = |choice: &WearChoice, role: &str| -> Result<(String, String), String> {
+            if choice.online
+                && let Some(serial) = &choice.serial
+            {
+                return Ok((serial.clone(), choice.avd.clone().unwrap_or_default()));
+            }
+            let avd_name = choice
+                .avd
+                .clone()
+                .ok_or_else(|| format!("{role} {}: no running serial", choice.label))?;
+            let serial = if let Some(serial) = device::serial_for_avd(&sdk, &avd_name) {
+                serial
+            } else {
+                avd::start_avd(
+                    &sdk,
+                    &avd_name,
+                    &LaunchOptions {
+                        cold: false,
+                        headless: false,
+                        hidden_window: true,
+                        extra: Vec::new(),
+                    },
+                )
+                .map_err(|e| format!("could not start {role} AVD {avd_name}: {e}"))?;
+                let boot = device::wait_boot(&sdk, &avd_name, Duration::from_secs(180))
+                    .map_err(|e| format!("{role} AVD {avd_name} did not finish booting: {e}"))?;
+                boot.serial
+            };
+            if !device::is_booted(&sdk, &serial) {
+                let _ = device::wait_boot(&sdk, &avd_name, Duration::from_secs(120));
+            }
+            Ok((serial, avd_name))
+        };
+        let (phone_serial, _) = resolve(&phone, "Phone")?;
+        let (wear_serial, wear_name) = resolve(&wear, "Wear")?;
+        let status = avd_core::wear::pair_wearable(&sdk, &phone_serial, &wear_serial, &wear_name)?;
+        Ok(status.message)
+    });
 }
 
 pub fn open_create(s: &mut State) {
@@ -1662,21 +1979,35 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         if s.env.is_none() && sdk_missing {
             s.env_loader.request((), |_| setup::environment_report());
         }
-        if let Some(control) = s.control.as_mut() {
-            let still_connected = s.data.as_ref().is_some_and(|d| {
-                d.adb
+        if let Some(data) = s.data.as_ref() {
+            for control in s.controls.iter_mut() {
+                let still_connected = data
+                    .adb
                     .iter()
-                    .any(|x| x.serial == control.serial && x.state == "device")
-            });
-            if still_connected {
-                control.missed = 0;
-            } else if control.frame.is_some() {
-                control.missed = control.missed.saturating_add(1);
-                if control.missed >= 2 && control.error.is_none() {
-                    control.error = Some("The device disconnected".to_string());
-                    control.stop.store(true, Ordering::Relaxed);
+                    .any(|x| x.serial == control.serial && x.state == "device");
+                if still_connected {
+                    control.missed = 0;
+                } else if control.frame.is_some() {
+                    control.missed = control.missed.saturating_add(1);
+                    if control.missed >= 2 && control.error.is_none() {
+                        control.error = Some("The device disconnected".to_string());
+                        control.stop.store(true, Ordering::Relaxed);
+                    }
                 }
             }
+        }
+        // Drop dead sessions except the one shown on the full control page (which reports the
+        // disconnect in place). Grid tiles fall back to their stopped state and can start again.
+        let open_key = s.open_control.clone();
+        s.controls.retain(|control| {
+            !(control.stop.load(Ordering::Relaxed)
+                && open_key.as_deref() != Some(control.avd.as_str()))
+        });
+        if let Some(key) = s.open_control.clone()
+            && s.control(&key).is_none()
+        {
+            s.open_control = None;
+            s.preview_touch = None;
         }
         // Forget finished starts and timed-out start requests.
         let now = std::time::Instant::now();
@@ -1688,7 +2019,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.starting.retain(|(name, since)| {
             !booted.contains(name) && now.duration_since(*since) < Duration::from_secs(240)
         });
-        // Open the control page once a requested start has finished booting.
+        // Open the control page once a requested start has finished booting (or keep the grid
+        // up to date when starting from multi-view).
         if let Some(pending) = s.pending_control.clone() {
             let ready = s
                 .data
@@ -1696,8 +2028,15 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .is_some_and(|d| d.booted.iter().any(|name| name == &pending));
             if ready {
                 s.pending_control = None;
-                open_control(s, &pending);
+                if s.multi_view {
+                    ensure_multi_controls(s);
+                } else {
+                    open_control(s, &pending);
+                }
             }
+        }
+        if s.multi_view {
+            ensure_multi_controls(s);
         }
         changed = true;
     }
@@ -1879,11 +2218,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.next_refresh = 0.0;
     }
 
-    // Live preview frames and input notices.
+    // Live preview frames and input notices from every open device session.
     let mut frame_received = false;
-    let mut frame_error: Option<String> = None;
     let mut notices: Vec<(String, bool)> = Vec::new();
-    if let Some(control) = s.control.as_mut() {
+    for control in s.controls.iter_mut() {
         loop {
             match control.rx.try_recv() {
                 Ok(FrameMsg::Frame {
@@ -1903,11 +2241,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     control.screen_rect = screen_rect;
                     control.frame_aspect = width as f32 / height.max(1) as f32;
                     control.error = None;
+                    control.missed = 0;
                     frame_received = true;
                 }
                 Ok(FrameMsg::Notice { message, error }) => notices.push((message, error)),
                 Ok(FrameMsg::Error(error)) => {
-                    frame_error = Some(error);
+                    control.error = Some(error);
+                    control.stop.store(true, Ordering::Relaxed);
                     break;
                 }
                 Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
@@ -1915,13 +2255,6 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if frame_received {
-        changed = true;
-    }
-    if let Some(error) = frame_error {
-        if let Some(control) = s.control.as_mut() {
-            control.error = Some(error);
-            control.stop.store(true, Ordering::Relaxed);
-        }
         changed = true;
     }
     for (message, error) in notices {
@@ -1941,6 +2274,29 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     form.error = Some(error);
                 } else {
                     toast(s, "Could not connect device", Some(error), true);
+                }
+            }
+        }
+        changed = true;
+    }
+    if let Some(result) = s.wear_pair_action.take() {
+        match result {
+            Ok(message) => {
+                if let Some(form) = s.wear_pair.as_mut() {
+                    form.busy = false;
+                    form.error = None;
+                    form.status = Some(message.clone());
+                }
+                toast(s, "Wear pairing", Some(message), false);
+                s.next_refresh = 0.0;
+            }
+            Err(error) => {
+                if let Some(form) = s.wear_pair.as_mut() {
+                    form.busy = false;
+                    form.status = None;
+                    form.error = Some(error);
+                } else {
+                    toast(s, "Wear pairing failed", Some(error), true);
                 }
             }
         }
@@ -2523,7 +2879,7 @@ fn scene_control(s: &mut State) {
     std::mem::forget(tx);
     let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
     std::mem::forget(cmd_rx);
-    s.control = Some(Control {
+    s.controls = vec![Control {
         avd: "Pixel_8_API_36".to_string(),
         display: "Pixel 8".to_string(),
         serial: "emulator-5554".to_string(),
@@ -2538,7 +2894,9 @@ fn scene_control(s: &mut State) {
         error: None,
         missed: 0,
         text: TextEdit::new(""),
-    });
+    }];
+    s.open_control = Some("Pixel_8_API_36".to_string());
+    s.preview_touch = None;
 }
 
 fn fallback_demo(
@@ -2608,6 +2966,13 @@ fn scene_setup_progress(s: &mut State) {
     });
 }
 
+fn scene_multi(s: &mut State) {
+    scene_control(s);
+    s.open_control = None;
+    s.multi_view = true;
+    s.preview_touch = None;
+}
+
 fn scene_pair(s: &mut State) {
     *s = demo_state();
     s.pair = Some(PairForm {
@@ -2634,6 +2999,7 @@ pub const SCENES: &[Scene] = &[
     ("toast", scene_toast),
     ("control", scene_control),
     ("pair", scene_pair),
+    ("multi", scene_multi),
 ];
 
 fn main() {

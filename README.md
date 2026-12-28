@@ -7,8 +7,8 @@ an MCP server for coding agents.
 
 | Binary | What it is |
 | --- | --- |
-| **`avd-manager`** | A native desktop app (Rust + [Rune](https://github.com/anomalyco/rune)) that sets up the SDK from scratch, manages AVDs (create, clone, edit, start, stop, wipe, delete, snapshots), downloads system images / `emulator` / `platform-tools` with `sdkmanager`, lists physical phones over USB and Wi-Fi (pair/connect dialog), and shows a live screen preview with tap, rotate, screenshot, volume, keys, scroll and text controls for emulators and physical devices. |
-| **`avd-mcp`** | An MCP server (stdio) plus CLI with 80 tools: full setup (`env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart`), AVD and snapshot lifecycle, physical devices and wireless ADB (`devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart`), app install/launch/state/logs/crashes, device files, APK inspection, screen snapshots with stable `@eN` refs, tap/type/fill/drag/scroll_to/checks, extended emulator controls (battery, network, calls, SMS), device settings, recording, shell and emulator-console escape hatches. Every device tool accepts a running AVD name **or** any adb serial (USB phone, Wi-Fi `host:port`, `emulator-5554`). |
+| **`avd-manager`** | A native desktop app (Rust + [Rune](https://github.com/anomalyco/rune)) that sets up the SDK from scratch, manages AVDs (create, clone, edit, start, stop, wipe, delete, snapshots), downloads system images / `emulator` / `platform-tools` with `sdkmanager`, lists physical phones over USB and Wi-Fi (pair/connect dialog), pairs Wear OS devices with phones, and shows live interactive previews (single control page or an all-emulators multi-view grid) with tap, drag, rotate, screenshot, volume, keys, scroll and text controls for emulators and physical devices. |
+| **`avd-mcp`** | An MCP server (stdio) plus CLI with 82 tools: full setup (`env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart`), AVD and snapshot lifecycle, physical devices and wireless ADB (`devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart`), app install/launch/state/logs/crashes, device files, APK inspection, screen snapshots with stable `@eN` refs, tap/type/fill/drag/scroll_to/checks, extended emulator controls (battery, network, calls, SMS), device settings, recording, shell and emulator-console escape hatches. Every device tool accepts a running AVD name **or** any adb serial (USB phone, Wi-Fi `host:port`, `emulator-5554`). |
 
 Both share one UI-free crate (`avd-core`) that talks to the official Android SDK tools
 (`avdmanager`, `emulator`, `adb`, `sdkmanager`) and to the plain-text AVD files, so it works
@@ -73,6 +73,24 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   buttons still go through one persistent `adb shell` per device, with one-shot adb commands as
   fallback. Physical phones and emulators without the gRPC endpoint fall back to
   `adb exec-out screencap` (about once a second) and `input tap` / `input swipe`.
+- **All emulators (multi-view)**: the **All emulators** button opens a grid of every AVD.
+  Running emulators appear as live, interactive tiles in their SDK bezels: click or drag any
+  tile to touch that device, open its own Extended Controls, or jump to its full Controls page
+  without leaving the session. Stopped AVDs show Start / Cold boot buttons, and starting one
+  keeps you in the grid as its tile goes live. Each live session is independent, so several
+  emulators can run and be controlled at the same time.
+- **Watch previews**: Wear OS round skins (for example `wearos_small_round` and
+  `wearos_large_round`) are drawn as a circular watch. Their opaque dark square plate is trimmed
+  away and the display is clipped to the circle, so the watch preview is round instead of a dark
+  box. Square/rectangular Wear skins keep their own bezel.
+- **Pair Wearable**: **Pair Wearable…** opens an Android Studio-style pairing dialog listing
+  phone candidates (physical phones and phone emulators, including stopped AVDs that start
+  automatically) and Wear OS candidates (Wear emulators and watches). **Pair** sets up the adb
+  bridge (`adb forward tcp:<port> tcp:5601` on the phone plus `adb reverse tcp:5601 tcp:<port>`
+  on the watch), refreshes Google Play services on the watch, grants `BLUETOOTH_CONNECT` and
+  launches the phone's companion pairing activity (Pixel Watch app's `EmulatorActivity` for a
+  Wear emulator, or the companion app launcher for a physical watch), then waits for the
+  pairing status. If the companion app is missing the phone opens its store page.
 - **Physical devices**: USB phones/tablets appear in a **Physical devices** list (with model,
   serial, USB/Wi-Fi and ready state; unauthorized devices show the state and the USB-debugging
   hint). Network devices have **Disconnect**; all ready devices have **Control**.
@@ -93,7 +111,7 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
 
 **Agents (`avd-mcp`)**
 
-- 65 tools covering environment bootstrap, AVD/snapshot lifecycle, SDK packages, apps, screen
+- 82 tools covering environment bootstrap, AVD/snapshot lifecycle, SDK packages, apps, screen
   reading, input, checks, batching, device settings, recording and logs (see below and
   [`skills/avd-emulator/SKILL.md`](skills/avd-emulator/SKILL.md)).
 - `snapshot` renders the `uiautomator` hierarchy as one line per element with a stable `@eN` ref,
@@ -220,6 +238,7 @@ avd-mcp skill install --dir ./my-skills # one folder
 | Setup | `env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart` |
 | AVD lifecycle | `avd_list`, `avd_status`, `avd_create`, `avd_clone`, `avd_edit`, `avd_delete`, `avd_wipe`, `avd_start`, `avd_wait_boot`, `avd_stop`, `avd_snapshots`, `snapshot_save`, `snapshot_load`, `snapshot_delete` |
 | Physical devices / ADB | `devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart` |
+| Wear OS pairing | `wear_pair`, `wear_unpair` |
 | SDK / packages | `sdk_status`, `device_profiles`, `system_images`, `sdk_list_packages`, `sdk_install`, `sdk_uninstall` |
 | Apps | `app_install`, `app_uninstall`, `app_launch`, `app_terminate`, `app_list`, `app_state`, `app_foreground`, `app_clear_data`, `app_permission`, `open_url`, `logcat`, `crashes`, `apk_info` |
 | Device files | `files_list`, `read_file`, `delete_file`, `make_dir`, `push_file`, `pull_file` |
@@ -371,8 +390,9 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
 | Device Manager (AVD list/create/edit/clone/wipe/delete/cold boot/stop/start, on-disk state, snapshots) | GUI + MCP (`avd_*`, `avd_snapshots`, `snapshot_*`) |
 | SDK Manager (platforms/tools/images list, install, uninstall, licenses, details) | GUI **SDK packages** + MCP (`sdk_list_packages`, `sdk_install`, `sdk_uninstall`, `sdk_licenses`, `system_images`) |
 | SDK setup / first-run | GUI setup checklist + **Set up automatically** / **Quick setup**; MCP `env_check`, `sdk_bootstrap`, `quickstart` |
-| Running Devices (screen mirror, tap, rotate, volume, back/home/recents, keyboard input, screenshots, native Extended Controls) | GUI **Control** page (native emulator Extended Controls window over gRPC); MCP `snapshot`, `screenshot`, `tap`, `drag`, `swipe`, `type_text`, `fill`, `key`, `device_rotate`, `device_power`, `device_battery`, `device_network`, `device_call`, `device_sms`, `device_location`, `emulator_console`, `screen_record` |
+| Running Devices (screen mirror, tap/drag, rotate, volume, back/home/recents, keyboard input, screenshots, native Extended Controls, multiple devices at once) | GUI **Control** page and **All emulators** multi-view grid (native emulator Extended Controls window over gRPC); MCP `snapshot`, `screenshot`, `tap`, `drag`, `swipe`, `type_text`, `fill`, `key`, `device_rotate`, `device_power`, `device_battery`, `device_network`, `device_call`, `device_sms`, `device_location`, `emulator_console`, `screen_record` |
 | Physical devices / Device Manager wireless pairing | GUI **Physical devices** + **Connect device…**; MCP `devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart` |
+| Wear OS emulator/device pairing (Pair Wearable) | GUI **Pair Wearable…** dialog; MCP `wear_pair`, `wear_unpair` |
 | Logcat | MCP `logcat` (lines, package pid, substring, level, tag, clear) and `crashes` |
 | Device Explorer / file transfer | MCP `files_list`, `read_file`, `delete_file`, `make_dir`, `push_file`, `pull_file` |
 | APK Analyzer (manifest, versions, SDKs, permissions, size) + install | MCP `apk_info`, `app_install` |

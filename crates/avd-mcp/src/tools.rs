@@ -997,6 +997,30 @@ pub fn tool_specs() -> Vec<Value> {
         schema(json!({}), &[]),
     );
 
+    add(
+        "wear_pair",
+        "Pair a Wear OS emulator or watch with a phone emulator or physical phone, like Android Studio's Pair Wearable: sets up the adb forward/reverse bridge on port 5601, refreshes Google Play services on the Wear device, grants BLUETOOTH_CONNECT and launches the phone's Wear companion pairing flow, then waits for the pairing status. `phone` and `wear` can be adb serials or running AVD names. Returns JSON.",
+        schema(
+            json!({
+                "phone": {"type": "string", "description": "Phone adb serial or running phone AVD name."},
+                "wear": {"type": "string", "description": "Wear device adb serial or running Wear OS AVD name."},
+                "wear_name": {"type": "string", "description": "Optional watch AVD name passed to the companion EmulatorActivity when identifying an emulator."},
+            }),
+            &["phone", "wear"],
+        ),
+    );
+    add(
+        "wear_unpair",
+        "Remove the adb forward/reverse bridge for a paired phone and Wear OS device and refresh the watch connection. Returns JSON.",
+        schema(
+            json!({
+                "phone": {"type": "string", "description": "Phone adb serial or running phone AVD name."},
+                "wear": {"type": "string", "description": "Wear device adb serial or running Wear OS AVD name."},
+            }),
+            &["phone", "wear"],
+        ),
+    );
+
     // --- emulator extended controls (battery, network, calls, SMS)
     add(
         "device_battery",
@@ -1162,6 +1186,7 @@ pub fn required_args(name: &str) -> Option<&'static [&'static str]> {
             &[]
         }
         "adb_pair" => &["address", "code"],
+        "wear_pair" | "wear_unpair" => &["phone", "wear"],
         "adb_connect" => &["address"],
         "device_call" | "device_end_call" => &["number"],
         "device_sms" => &["number", "text"],
@@ -2849,6 +2874,55 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 "Restarted the adb server",
                 json!({ "schema": 1, "restarted": true, "output": output }),
             ))
+        }
+        name @ ("wear_pair" | "wear_unpair") => {
+            let sdk = host.sdk()?;
+            let running = device::running_emulators(&sdk);
+            let devices = device::adb_devices_long(&sdk).unwrap_or_default();
+            let resolve = |arg: &str| -> Result<(String, String), String> {
+                let value = req_str(args, arg)?;
+                if let Some(found) = running.iter().find(|r| r.avd == value) {
+                    return Ok((found.serial.clone(), found.avd.clone()));
+                }
+                if devices.iter().any(|d| d.serial == value) {
+                    let avd = running
+                        .iter()
+                        .find(|r| r.serial == value)
+                        .map(|r| r.avd.clone())
+                        .unwrap_or_default();
+                    return Ok((value.clone(), avd));
+                }
+                Err(format!(
+                    "{arg} \"{value}\" is not a running AVD or connected adb device"
+                ))
+            };
+            let (phone_serial, _) = resolve("phone")?;
+            let (wear_serial, mut wear_name) = resolve("wear")?;
+            if name == "wear_unpair" {
+                avd_core::wear::unpair_wearable(&sdk, &phone_serial, &wear_serial)?;
+                Ok(Outcome::json(json!({
+                    "schema": 1,
+                    "unpaired": true,
+                    "phone": phone_serial,
+                    "wear": wear_serial,
+                })))
+            } else {
+                if let Some(name) = arg_str(args, "wear_name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    wear_name = name.to_string();
+                }
+                let status =
+                    avd_core::wear::pair_wearable(&sdk, &phone_serial, &wear_serial, &wear_name)?;
+                let mut value = serde_json::to_value(&status).map_err(|e| e.to_string())?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("schema".into(), json!(1));
+                    object.insert("phone".into(), json!(phone_serial));
+                    object.insert("wear".into(), json!(wear_serial));
+                }
+                Ok(Outcome::json(value))
+            }
         }
         "device_battery" => {
             let (sdk, _avd, serial) = resolve_device(host, args)?;

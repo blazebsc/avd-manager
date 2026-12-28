@@ -100,6 +100,12 @@ adb_restart {}                                          // adb kill-server + sta
 - `devices_list.wireless_discovered` lists devices advertising Wireless debugging on the local
   network (from `adb mdns services`); their address can go straight to `adb_connect` (or `adb_pair`
   when the service is `_adb-tls-pairing._tcp`).
+- **Wear OS pairing**: `wear_pair {"phone": "Pixel_10", "wear": "Wear_OS_Small_Round"}` bridges a
+  Wear OS emulator/watch to a phone emulator or physical phone the way Android Studio's Pair
+  Wearable does (adb forward/reverse on port 5601, GMS refresh, companion app pairing prompt).
+  Both arguments can be adb serials or running AVD names. `wear_unpair` removes the bridge. The
+  phone needs the Wear companion app (for example the Pixel Watch app) installed; if it is
+  missing the phone opens its Play Store listing.
 - **USB phone**: on the phone enable Developer options -> USB debugging, plug it in and accept
   the "Allow USB debugging" prompt. It then shows in `devices_list` with `kind: "usb"` and
   `state: "device"`. State `unauthorized` means the prompt was not accepted; `offline` means

@@ -15,13 +15,14 @@ use avd_core::packages;
 
 use crate::{
     ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, PreviewQuality,
-    State, cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
-    close_selects, control_command, control_extended_controls, control_key, control_rotate,
+    State, WearChoice, cancel_install, cancel_setup, close_control, close_form, close_multi,
+    close_packages, close_pair, close_selects, close_wear_pair, control_command_for,
+    control_extended_controls, control_extended_controls_for, control_key, control_rotate,
     control_rotate_left, control_screenshot, control_scroll, map_composed_pointer,
-    map_composed_pointer_clamped, open_control, open_create, open_edit, open_packages, open_pair,
-    reload_packages, request_action, request_refresh, send_control_text, set_device_choice,
-    set_image_choice, start_install, start_setup, submit_form, submit_pair, toggle_device_open,
-    toggle_image_open,
+    map_composed_pointer_clamped, open_control, open_create, open_edit, open_multi, open_packages,
+    open_pair, open_wear_pair, reload_packages, request_action, request_refresh, send_control_text,
+    set_device_choice, set_image_choice, start_install, start_setup, submit_form, submit_pair,
+    submit_wear_pair, toggle_device_open, toggle_image_open, wear_choices,
 };
 
 pub const SDK_MISSING: &str = "Android SDK not found. Set ANDROID_HOME to an SDK folder that has \
@@ -43,8 +44,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
     let window_size = cx.window_size();
     let mut layer: Vec<El> = Vec::new();
-    let body = if s.control.is_some() {
-        control_page(s, &k, window_size, cx.env().scale.max(1.0))
+    let scale = cx.env().scale.max(1.0);
+    let body = if let Some(control) = s.active_control() {
+        control_page(s, control, &k, window_size, scale)
+    } else if s.multi_view {
+        multi_page(s, &k, window_size, scale)
     } else {
         main_body(s, &k)
     };
@@ -52,6 +56,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     form_dialog(s, &k, &mut layer);
     packages_dialog(s, &k, &mut layer);
     pair_dialog(s, &k, &mut layer);
+    wear_pair_dialog(s, &k, &mut layer);
     form_select_overlays(s, &k, &mut layer);
     toast_layer(s, &k, &mut layer);
     rune_kit::root(body, layer)
@@ -119,6 +124,24 @@ fn header(s: &State, k: &Kit, subtitle: &str) -> El {
                 .on_press(|s: &mut State| request_refresh(s))
                 .build(k)
                 .key("refresh"),
+        )
+        .child(
+            Button::new("All emulators")
+                .variant(ButtonVariant::Outline)
+                .help("See every AVD at once and use running emulators side by side")
+                .disabled(!has_sdk)
+                .on_press(|s: &mut State| open_multi(s))
+                .build(k)
+                .key("multi-view"),
+        )
+        .child(
+            Button::new("Pair Wearable…")
+                .variant(ButtonVariant::Ghost)
+                .help("Pair a Wear OS emulator or watch with a phone emulator or physical phone")
+                .disabled(!has_sdk)
+                .on_press(|s: &mut State| open_wear_pair(s))
+                .build(k)
+                .key("open-wear-pair"),
         )
         .child(
             Button::new("Connect device…")
@@ -491,12 +514,370 @@ fn setup_progress(s: &State, k: &Kit) -> El {
         )
 }
 
-// ---------------------------------------------------------------- live emulator control page
+// ---------------------------------------------------------------- multi-view grid
 
-fn control_page(s: &State, k: &Kit, window_size: (f32, f32), scale: f32) -> El {
-    let Some(control) = &s.control else {
+fn avd_details(a: &Avd) -> String {
+    let mut details: Vec<String> = Vec::new();
+    if !a.api.is_empty() {
+        details.push(packages::image_label(&a.api, &a.tag, &a.abi));
+    } else {
+        details.push("Unknown system image".to_string());
+    }
+    if a.ram_mb > 0 {
+        details.push(format!("{} MB RAM", a.ram_mb));
+    }
+    if a.cores > 0 {
+        details.push(format!("{} cores", a.cores));
+    }
+    let disk = pretty_disk(&a.disk);
+    if !disk.is_empty() {
+        details.push(disk);
+    }
+    if !a.device.is_empty() {
+        details.push(a.device.clone());
+    }
+    details.join(" · ")
+}
+
+fn live_tile(
+    control: &Control,
+    k: &Kit,
+    width: f32,
+    height: f32,
+    scale: f32,
+    quality: PreviewQuality,
+) -> El {
+    let pad = 12.0;
+    let footer_h = 92.0;
+    let aspect = control.frame_aspect.clamp(0.2, 3.0);
+    let max_w = (width - pad * 2.0).max(40.0);
+    let max_h = (height - footer_h - pad * 2.0).max(60.0);
+    let preview_h = (max_w / aspect).min(max_h).max(40.0).round();
+    let compose_h = (preview_h * quality.factor(scale))
+        .round()
+        .clamp(preview_h, 2560.0) as u32;
+    control.target_height.store(compose_h, Ordering::Relaxed);
+    let key = control.avd.clone();
+    let key_open = control.avd.clone();
+    let key_ext = control.avd.clone();
+    let key_stop = control.avd.clone();
+    let open_key = key_open.clone();
+    let ext_key = key_ext.clone();
+    let stop_key = key_stop.clone();
+    let display = control.display.clone();
+    let live = control.error.is_none();
+    col()
+        .key(format!("tile-{key}"))
+        .w(width)
+        .h(height)
+        .padding(pad)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .child(
+            el().key(format!("tile-preview-{key}"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .child(control_preview(control, k, preview_h)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(display)
+                        .font(TextStyle::new(15.0, 600.0).lh(20.0))
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(if live {
+                    Badge::new("Live").variant(BadgeVariant::Success).build(k)
+                } else {
+                    Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k)
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    Button::new("Controls")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |s: &mut State| open_control(s, &open_key))
+                        .build(k)
+                        .key(format!("tile-controls-{key_open}"))
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Ext. Controls")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut State| control_extended_controls_for(s, &ext_key))
+                        .build(k)
+                        .key(format!("tile-ext-{key_ext}")),
+                )
+                .child(
+                    Button::new("Stop")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut State| {
+                            request_action(
+                                s,
+                                ActionRequest::Stop {
+                                    name: stop_key.clone(),
+                                },
+                            )
+                        })
+                        .build(k)
+                        .key(format!("tile-stop-{key_stop}")),
+                ),
+        )
+}
+
+fn stopped_tile(a: &Avd, k: &Kit, width: f32, height: f32, starting: bool) -> El {
+    let name_start = a.name.clone();
+    let name_cold = a.name.clone();
+    let name = a.name.clone();
+    col()
+        .key(format!("tile-{name}"))
+        .w(width)
+        .h(height)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .child(
+            el().w_full().grow(1.0).min_h(0.0).center().child(
+                col()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(a.display_name.clone())
+                            .font(TextStyle::new(17.0, 600.0).lh(22.0))
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(avd_details(a))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .center(),
+                    )
+                    .child(if starting {
+                        Badge::new("Starting")
+                            .variant(BadgeVariant::Warning)
+                            .build(k)
+                    } else {
+                        Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k)
+                    })
+                    .child(if starting {
+                        Spinner::new().build(k)
+                    } else {
+                        spacer().h(2.0)
+                    }),
+            ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Start")
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(starting)
+                        .on_press(move |s: &mut State| {
+                            request_action(
+                                s,
+                                ActionRequest::Start {
+                                    name: name_start.clone(),
+                                    cold: false,
+                                },
+                            )
+                        })
+                        .build(k)
+                        .key(format!("tile-start-{}", a.name))
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Cold boot")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(starting)
+                        .on_press(move |s: &mut State| {
+                            request_action(
+                                s,
+                                ActionRequest::Start {
+                                    name: name_cold.clone(),
+                                    cold: true,
+                                },
+                            )
+                        })
+                        .build(k)
+                        .key(format!("tile-cold-{}", a.name))
+                        .grow(1.0),
+                ),
+        )
+}
+
+fn multi_page(s: &State, k: &Kit, window_size: (f32, f32), scale: f32) -> El {
+    let Some(data) = &s.data else {
         return main_body(s, k);
     };
+    let running: HashMap<&str, &RunningEmulator> =
+        data.running.iter().map(|r| (r.avd.as_str(), r)).collect();
+    let starting = s.starting_avds();
+    let running_count = data
+        .avds
+        .iter()
+        .filter(|a| running.contains_key(a.name.as_str()))
+        .count();
+    let header = row()
+        .key("multi-header")
+        .w_full()
+        .px(28.0)
+        .py(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            Button::new("← Devices")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| close_multi(s))
+                .build(k)
+                .key("multi-back"),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("All emulators").font(title_style()).color(k.c.text_base))
+                .child(
+                    text(format!(
+                        "{} running · {} total · click or drag any live tile, or open Controls for keys and text",
+                        running_count,
+                        data.avds.len()
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate(),
+                ),
+        )
+        .child(
+            Button::new("Pair Wearable…")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| open_wear_pair(s))
+                .build(k)
+                .key("multi-wear-pair"),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| request_refresh(s))
+                .build(k)
+                .key("multi-refresh"),
+        )
+        .child(
+            Button::new("New AVD")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State| open_create(s))
+                .build(k)
+                .key("multi-new-avd"),
+        );
+    let body = if data.avds.is_empty() {
+        centered(
+            k,
+            col()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    text("No virtual devices yet")
+                        .font(heading_style())
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Create an AVD to see it here.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                ),
+        )
+    } else {
+        let n = data.avds.len();
+        let gap = 16.0;
+        let footer_h = 92.0;
+        let pad = 12.0;
+        let avail_w = (window_size.0 - 56.0).max(240.0);
+        let avail_h = (window_size.1 - 190.0).max(200.0);
+        let mut best_cols = 1usize;
+        let mut best_score = -1.0f32;
+        for cols in 1..=n {
+            let rows = n.div_ceil(cols);
+            let cell_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+            let cell_h = (avail_h - gap * (rows as f32 - 1.0)) / rows as f32;
+            if cell_w < 140.0 || cell_h < 160.0 {
+                continue;
+            }
+            let mut score = f32::MAX;
+            for a in &data.avds {
+                let aspect = s
+                    .control(&a.name)
+                    .map(|c| c.frame_aspect)
+                    .unwrap_or(0.5)
+                    .clamp(0.2, 3.0);
+                let preview_w = ((cell_w - pad * 2.0).max(40.0)) / aspect;
+                let preview_h = (cell_h - footer_h - pad * 2.0).max(40.0);
+                score = score.min(preview_w.min(preview_h));
+            }
+            if score > best_score {
+                best_score = score;
+                best_cols = cols;
+            }
+        }
+        let cols = best_cols;
+        let rows = n.div_ceil(cols);
+        let cell_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(140.0);
+        let cell_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(160.0, 1600.0);
+        let mut grid = col().key("multi-grid").w_full().gap(gap).px(28.0).py(18.0);
+        for chunk in data.avds.chunks(cols) {
+            let mut row_el = row().w_full().gap(gap).items_start();
+            for a in chunk {
+                let is_starting = starting.iter().any(|name| name == &a.name);
+                let tile = if let Some(control) = s.control(&a.name)
+                    && control.error.is_none()
+                {
+                    live_tile(control, k, cell_w, cell_h, scale, s.preview_quality)
+                } else if is_starting || running.contains_key(a.name.as_str()) {
+                    stopped_tile(a, k, cell_w, cell_h, true)
+                } else {
+                    stopped_tile(a, k, cell_w, cell_h, false)
+                };
+                row_el = row_el.child(tile);
+            }
+            grid = grid.child(row_el);
+        }
+        col()
+            .key("multi-viewport")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(grid)
+    };
+    col()
+        .key("multi-page")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(k.c.border_base))
+        .child(body)
+}
+
+// ---------------------------------------------------------------- live emulator control page
+
+fn control_page(s: &State, control: &Control, k: &Kit, window_size: (f32, f32), scale: f32) -> El {
     let running = s.data.as_ref().is_some_and(|d| {
         d.adb
             .iter()
@@ -532,11 +913,15 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32), scale: f32) -> El {
         .gap(10.0)
         .center_y()
         .child(
-            Button::new("← Devices")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| close_control(s))
-                .build(k)
-                .key("control-back"),
+            Button::new(if s.multi_view {
+                "← All emulators"
+            } else {
+                "← Devices"
+            })
+            .variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut State| close_control(s))
+            .build(k)
+            .key("control-back"),
         )
         .child(
             col()
@@ -633,15 +1018,17 @@ fn control_preview(control: &Control, k: &Kit, preview_h: f32) -> El {
         || control.screen_rect.1 > 0.001
         || control.screen_rect.2 < 0.999
         || control.screen_rect.3 < 0.999;
+    let key_for_pointer = control.avd.clone();
     let screen = match &control.frame {
         Some(pixels) => el()
             .key("device-screen")
             .w((preview_h * aspect).round())
             .h(preview_h)
             .pixels(pixels)
-            .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+            .on_drag(move |s: &mut State, d: &mut Drag, _tx: &mut Tx| {
+                let key = key_for_pointer.as_str();
                 let mapped = {
-                    let Some(control) = s.control.as_ref() else {
+                    let Some(control) = s.control(key) else {
                         return;
                     };
                     if control.frame.is_none()
@@ -657,7 +1044,7 @@ fn control_preview(control: &Control, k: &Kit, preview_h: f32) -> El {
                             map_composed_pointer(nx, ny, control.screen_rect, control.device_size)
                         }
                         Phase::Move | Phase::Up => {
-                            if !s.preview_touch_active {
+                            if s.preview_touch.as_deref() != Some(key) {
                                 return;
                             }
                             map_composed_pointer_clamped(
@@ -674,13 +1061,15 @@ fn control_preview(control: &Control, k: &Kit, preview_h: f32) -> El {
                 };
                 match d.phase {
                     Phase::Down => {
-                        s.preview_touch_active = true;
-                        control_command(s, ControlCmd::TouchDown(x, y));
+                        s.preview_touch = Some(key.to_string());
+                        control_command_for(s, key, ControlCmd::TouchDown(x, y));
                     }
-                    Phase::Move => control_command(s, ControlCmd::TouchMove(x, y)),
+                    Phase::Move => control_command_for(s, key, ControlCmd::TouchMove(x, y)),
                     Phase::Up => {
-                        s.preview_touch_active = false;
-                        control_command(s, ControlCmd::TouchUp(x, y));
+                        if s.preview_touch.as_deref() == Some(key) {
+                            s.preview_touch = None;
+                            control_command_for(s, key, ControlCmd::TouchUp(x, y));
+                        }
                     }
                 }
             }),
@@ -811,7 +1200,7 @@ fn control_panel(control: &Control, k: &Kit, quality: PreviewQuality, compose_h:
             TextInput::new(&control.text)
                 .placeholder("Text for the focused field on the device")
                 .width(None)
-                .on_edit(|s: &mut State| &mut s.control.as_mut().expect("control open").text)
+                .on_edit(|s: &mut State| &mut s.active_control_mut().expect("control open").text)
                 .on_submit(|s: &mut State, _tx: &mut Tx| send_control_text(s, false))
                 .build(k),
         )
@@ -1411,6 +1800,187 @@ fn pair_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .fit()
         .open(true)
         .on_close(|s: &mut State| close_pair(s))
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
+fn wear_choice_list(
+    title: &str,
+    hint: &str,
+    items: &[&WearChoice],
+    selected: Option<&str>,
+    is_wear: bool,
+    busy: bool,
+    k: &Kit,
+) -> El {
+    let mut list = col()
+        .key(if is_wear {
+            "wear-devices"
+        } else {
+            "wear-phones"
+        })
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(title.to_string())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(hint.to_string())
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    if items.is_empty() {
+        list = list.child(
+            text(if is_wear {
+                "No Wear OS AVDs or watches found. Create a Wear OS AVD first."
+            } else {
+                "No phones found. Connect a phone or create a phone AVD."
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap(),
+        );
+    }
+    for item in items {
+        let key = item.key.clone();
+        let action_key = key.clone();
+        let label = format!("{} · {}", item.label, item.detail);
+        list = list.child(
+            Button::new(label)
+                .variant(if selected == Some(key.as_str()) {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .disabled(busy)
+                .on_press(move |s: &mut State| {
+                    if let Some(form) = s.wear_pair.as_mut() {
+                        if is_wear {
+                            form.wear = Some(action_key.clone());
+                            form.error = None;
+                        } else {
+                            form.phone = Some(action_key.clone());
+                            form.error = None;
+                        }
+                    }
+                })
+                .build(k)
+                .key(format!(
+                    "wear-{}-{}",
+                    if is_wear { "device" } else { "phone" },
+                    key
+                ))
+                .w_full(),
+        );
+    }
+    list
+}
+
+fn wear_pair_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(form) = &s.wear_pair else { return };
+    let choices = wear_choices(s);
+    let phones: Vec<&WearChoice> = choices.iter().filter(|choice| !choice.is_wear).collect();
+    let wears: Vec<&WearChoice> = choices.iter().filter(|choice| choice.is_wear).collect();
+    let mut body = col()
+        .key("wear-pair-body")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Pair a Wear OS emulator or watch with a phone emulator or physical phone. Stopped AVDs start automatically when you press Pair. Pairing uses the Wear companion app on the phone (for example the Pixel Watch app); if it is missing, the phone opens its store page.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key("wear-pair-columns")
+                .w_full()
+                .gap(16.0)
+                .items_start()
+                .child(
+                    col().grow(1.0).min_w(0.0).child(wear_choice_list(
+                        "Phone",
+                        "Physical phone or phone emulator",
+                        &phones,
+                        form.phone.as_deref(),
+                        false,
+                        form.busy,
+                        k,
+                    )),
+                )
+                .child(
+                    col().grow(1.0).min_w(0.0).child(wear_choice_list(
+                        "Wearable",
+                        "Wear OS emulator or watch",
+                        &wears,
+                        form.wear.as_deref(),
+                        true,
+                        form.busy,
+                        k,
+                    )),
+                ),
+        );
+    if form.busy || form.status.is_some() {
+        body = body.child(
+            row()
+                .key("wear-pair-status")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(if form.busy {
+                    Spinner::new().build(k)
+                } else {
+                    Badge::new("Pairing")
+                        .variant(BadgeVariant::Success)
+                        .build(k)
+                })
+                .child(
+                    text(form.status.clone().unwrap_or_default())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    }
+    if let Some(error) = &form.error {
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap(),
+        );
+    }
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .disabled(form.busy)
+                .on_press(|s: &mut State| close_wear_pair(s))
+                .build(k)
+                .key("wear-pair-cancel"),
+        )
+        .child(
+            Button::new("Pair")
+                .variant(ButtonVariant::Contrast)
+                .disabled(form.busy || form.phone.is_none() || form.wear.is_none())
+                .help("Set up the ADB bridge and open the phone's Wear pairing prompt")
+                .on_press(|s: &mut State| submit_wear_pair(s))
+                .build(k)
+                .key("wear-pair-submit"),
+        );
+    Dialog::new("wear-pair-dialog", "Pair Wearable")
+        .description("Android Studio-style Wear OS emulator and watch pairing")
+        .width(820.0)
+        .fit()
+        .open(true)
+        .on_close(|s: &mut State| close_wear_pair(s))
         .child(body)
         .footer(footer)
         .build(k, layer);
@@ -2218,7 +2788,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         rt.update(move |s, _| {
             crate::scene_control(s);
-            s.control.as_mut().unwrap().commands = cmd_tx;
+            s.active_control_mut().unwrap().commands = cmd_tx;
         });
         rt.frame(0.0);
         let (x, y) = rt.find("device-screen").unwrap();
@@ -2252,7 +2822,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         rt.update(move |s, _| {
             crate::scene_control(s);
-            let control = s.control.as_mut().unwrap();
+            let control = s.active_control_mut().unwrap();
             control.commands = cmd_tx;
             // A device frame whose screen sits away from the preview centre.
             control.screen_rect = (0.9, 0.9, 0.05, 0.05);
@@ -2274,7 +2844,7 @@ mod tests {
         let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
         rt.update(|s, _| {
             crate::scene_control(s);
-            if let Some(control) = s.control.as_mut() {
+            if let Some(control) = s.active_control_mut() {
                 // Point at a serial that does not exist so test clicks never touch a device.
                 control.serial = "emulator-9999".to_string();
             }
@@ -2309,16 +2879,16 @@ mod tests {
 
         // Typing clears the field immediately and queues the text command.
         rt.update(|s, _| {
-            s.control.as_mut().unwrap().text = TextEdit::new("hello");
+            s.active_control_mut().unwrap().text = TextEdit::new("hello");
         });
         rt.frame(0.0);
         click(&mut rt, "control-type");
-        assert_eq!(rt.state.control.as_ref().unwrap().text.text, "");
+        assert_eq!(rt.state.active_control().unwrap().text.text, "");
 
         // Back returns to the device list.
         click(&mut rt, "control-back");
         rt.frame(0.0);
-        assert!(rt.state.control.is_none());
+        assert!(rt.state.active_control().is_none());
         assert!(rt.find("new-avd").is_some());
     }
 
@@ -2329,8 +2899,7 @@ mod tests {
         rt.frame(0.0);
         let auto = rt
             .state
-            .control
-            .as_ref()
+            .active_control()
             .unwrap()
             .target_height
             .load(Ordering::Relaxed);
@@ -2340,8 +2909,7 @@ mod tests {
         assert_eq!(rt.state.preview_quality, crate::PreviewQuality::Two);
         let two = rt
             .state
-            .control
-            .as_ref()
+            .active_control()
             .unwrap()
             .target_height
             .load(Ordering::Relaxed);
@@ -2353,8 +2921,7 @@ mod tests {
         rt.frame(0.0);
         let one = rt
             .state
-            .control
-            .as_ref()
+            .active_control()
             .unwrap()
             .target_height
             .load(Ordering::Relaxed);
@@ -2366,7 +2933,7 @@ mod tests {
         let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
         rt.update(|s, _| {
             crate::scene_control(s);
-            let control = s.control.as_mut().unwrap();
+            let control = s.active_control_mut().unwrap();
             control.frame = None;
             control.device_size = (0, 0);
         });
@@ -2375,7 +2942,7 @@ mod tests {
         assert!(rt.find("device-screen").is_none());
 
         rt.update(|s, _| {
-            let control = s.control.as_mut().unwrap();
+            let control = s.active_control_mut().unwrap();
             control.error = Some("device offline".to_string());
         });
         rt.frame(0.0);
@@ -2423,8 +2990,7 @@ mod tests {
         rt.frame(0.0);
         let control = rt
             .state
-            .control
-            .as_ref()
+            .active_control()
             .expect("control opened for the USB phone");
         assert_eq!(control.serial, "38241FDJH01234");
         assert_eq!(control.display, "Pixel 8 Pro");
@@ -2434,7 +3000,57 @@ mod tests {
         );
         click(&mut rt, "control-back");
         rt.frame(0.0);
-        assert!(rt.state.control.is_none());
+        assert!(rt.state.active_control().is_none());
+    }
+
+    #[test]
+    fn wear_pair_dialog_lists_devices_and_validates_selection() {
+        let mut rt = build_app().headless_runtime((1200.0, 800.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            *s = crate::demo_state();
+            if let Some(data) = s.data.as_mut() {
+                data.avds.push(Avd {
+                    name: "Wear_OS_Small_Round".to_string(),
+                    display_name: "Wear OS Small Round".to_string(),
+                    dir: std::path::PathBuf::from("/tmp/Wear_OS_Small_Round.avd"),
+                    api: "android-37.0".to_string(),
+                    tag: "android-wear-signed".to_string(),
+                    abi: "x86_64".to_string(),
+                    ram_mb: 2048,
+                    cores: 4,
+                    disk: "4G".to_string(),
+                    device: "wearos_small_round".to_string(),
+                });
+            }
+            crate::open_wear_pair(s);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("wear-pair-body").is_some());
+        assert!(rt.find("wear-phone-emulator-5554").is_some());
+        assert!(rt.find("wear-device-Wear_OS_Small_Round").is_some());
+        assert!(rt.find("wear-pair-submit").is_some());
+
+        // Pair without selecting anything reports a validation message.
+        rt.update(|s, _| crate::submit_wear_pair(s));
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .wear_pair
+                .as_ref()
+                .and_then(|form| form.error.as_deref())
+                .is_some_and(|error| error.contains("Choose a phone"))
+        );
+
+        // Select a phone and a Wear device; cancel closes without starting a worker.
+        click(&mut rt, "wear-phone-emulator-5554");
+        click(&mut rt, "wear-device-Wear_OS_Small_Round");
+        rt.frame(0.0);
+        let form = rt.state.wear_pair.as_ref().unwrap();
+        assert_eq!(form.phone.as_deref(), Some("emulator-5554"));
+        assert_eq!(form.wear.as_deref(), Some("Wear_OS_Small_Round"));
+        click(&mut rt, "wear-pair-cancel");
+        rt.frame(0.0);
+        assert!(rt.state.wear_pair.is_none());
     }
 
     #[test]
@@ -2509,14 +3125,95 @@ mod tests {
     }
 
     #[test]
+    fn multi_view_shows_all_avds_with_live_and_stopped_tiles() {
+        let mut rt = build_app().headless_runtime((1500.0, 1000.0), Env::new(true, 1.0));
+        rt.update(|s, _| crate::scene_multi(s));
+        rt.frame(0.0);
+        assert!(rt.find("multi-page").is_some());
+        assert!(rt.find("tile-Pixel_8_API_36").is_some());
+        assert!(rt.find("tile-controls-Pixel_8_API_36").is_some());
+        assert!(rt.find("tile-ext-Pixel_8_API_36").is_some());
+        assert!(rt.find("tile-stop-Pixel_8_API_36").is_some());
+        assert!(rt.find("tile-start-Pixel_Tablet_API_36").is_some());
+        assert!(rt.find("tile-start-AOSP_API_35").is_some());
+
+        // Opening Controls keeps multi-view as the return target.
+        click(&mut rt, "tile-controls-Pixel_8_API_36");
+        rt.frame(0.0);
+        assert!(rt.state.active_control().is_some());
+        assert!(rt.state.multi_view);
+        click(&mut rt, "control-back");
+        rt.frame(0.0);
+        assert!(rt.state.active_control().is_none());
+        assert!(rt.find("multi-page").is_some());
+
+        click(&mut rt, "multi-back");
+        rt.frame(0.0);
+        assert!(!rt.state.multi_view);
+        assert!(rt.state.controls.is_empty());
+        assert!(rt.find("new-avd").is_some());
+    }
+
+    #[test]
+    fn live_tile_preview_is_interactive() {
+        let mut rt = build_app().headless_runtime((1500.0, 1000.0), Env::new(true, 1.0));
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        rt.update(move |s, _| {
+            crate::scene_multi(s);
+            s.control_mut("Pixel_8_API_36").unwrap().commands = cmd_tx;
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("device-screen").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let commands: Vec<ControlCmd> = cmd_rx.try_iter().collect();
+        assert!(matches!(commands.first(), Some(ControlCmd::TouchDown(..))));
+        assert!(matches!(commands.last(), Some(ControlCmd::TouchUp(..))));
+    }
+
+    #[test]
+    fn all_emulators_button_opens_multi_view_and_sessions_start() {
+        let mut rt = build_app().headless_runtime((1500.0, 1000.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            *s = crate::demo_state();
+            if let Some(data) = s.data.as_mut() {
+                for running in &mut data.running {
+                    // Avoid touching a real emulator while the capture worker starts.
+                    running.serial = "emulator-9999".to_string();
+                }
+            }
+        });
+        rt.frame(0.0);
+        click(&mut rt, "multi-view");
+        rt.frame(0.0);
+        assert!(rt.state.multi_view);
+        assert!(rt.find("multi-page").is_some());
+        assert!(
+            rt.state.control("Pixel_8_API_36").is_some(),
+            "running AVD gets a live session in multi-view"
+        );
+        assert!(rt.find("tile-Pixel_8_API_36").is_some());
+        click(&mut rt, "multi-back");
+        rt.frame(0.0);
+        assert!(!rt.state.multi_view);
+        assert!(rt.state.controls.is_empty());
+        assert!(rt.find("multi-view").is_some());
+    }
+
+    #[test]
     fn physical_device_control_has_no_emulator_extended_controls() {
         let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
         rt.update(|s, _| {
             crate::scene_control(s);
-            let control = s.control.as_mut().unwrap();
-            control.avd = "RFCW80JVHKP".to_string();
-            control.display = "Samsung SM-S911B".to_string();
-            control.serial = "RFCW80JVHKP".to_string();
+            {
+                let control = s.active_control_mut().unwrap();
+                control.avd = "RFCW80JVHKP".to_string();
+                control.display = "Samsung SM-S911B".to_string();
+                control.serial = "RFCW80JVHKP".to_string();
+            }
+            s.open_control = Some("RFCW80JVHKP".to_string());
         });
         rt.frame(0.0);
         assert!(rt.find("tb-power").is_some());
