@@ -38,7 +38,7 @@ quickstart {}                                   // ONE CALL: bootstrap + emulato
   downloads and the boot; the result has `schema`, `avd`, `created`, `started`, `serial`,
   `boot_ms`, `image`, `root` and the `log`/`tail` lines.
 - Needs Java 17+ on `PATH`; `sdk_bootstrap` needs `curl` and `unzip`. Without KVM the emulator
-  still runs but is very slow — say so if `env_check.kvm` is false.
+  still runs but is very slow, say so if `env_check.kvm` is false.
 - Already have an SDK? Skip to section 1; use `sdk_install` for extra packages and `sdk_uninstall`
   to remove them.
 
@@ -62,7 +62,7 @@ avd_start {"name": "qa", "headless": true}                // waits for boot by d
   network-bound (5-20 s).
 - `avd_start` starts a **detached** emulator process and waits for `sys.boot_completed=1` (default
   timeout 180 s; cold boots on a fresh AVD can take 1-3 minutes). Options: `cold: true` (ignore
-  snapshot), `headless: true` (no window — use this for agent work), `wipe: true` (wipe data first,
+  snapshot), `headless: true` (no window, use this for agent work), `wipe: true` (wipe data first,
   implies cold). Starting an AVD that is already running is an error.
 - `avd_wait_boot {"name": "qa", "timeout_s": 180}` when you started with `wait_boot: false`.
 - `avd_stop {"name": "qa"}`; `avd_wipe {"name": "qa"}` wipes userdata/cache/snapshots without
@@ -85,13 +85,16 @@ avd_start {"name": "qa", "headless": true}                // waits for boot by d
 ## 1b. Physical phones (USB and Wi-Fi debugging)
 
 ```jsonc
-devices_list {}                                         // every adb device: serial, state, kind (emulator/usb/network), model, avd
+devices_list {}                                         // adb devices (serial, state, kind, model, avd) + wireless_discovered (mDNS)
 adb_pair {"address": "192.168.1.42:37123", "code": "482913"}   // Wireless debugging "Pair device with pairing code"
 adb_connect {"address": "192.168.1.42:37000"}          // IP:port on the main Wireless debugging screen
 adb_disconnect {"address": "192.168.1.42:37000"}       // omit address to disconnect every network device
 adb_restart {}                                          // adb kill-server + start-server (like Studio's Restart ADB)
 ```
 
+- `devices_list.wireless_discovered` lists devices advertising Wireless debugging on the local
+  network (from `adb mdns services`); their address can go straight to `adb_connect` (or `adb_pair`
+  when the service is `_adb-tls-pairing._tcp`).
 - **USB phone**: on the phone enable Developer options -> USB debugging, plug it in and accept
   the "Allow USB debugging" prompt. It then shows in `devices_list` with `kind: "usb"` and
   `state: "device"`. State `unauthorized` means the prompt was not accepted; `offline` means
@@ -123,14 +126,14 @@ next screen (or the action line only with `after: "none"`).
 
 More app tools:
 
-- `app_state {"package": "com.example.app"}` — JSON: installed `version_name`/`version_code`,
+- `app_state {"package": "com.example.app"}`, JSON: installed `version_name`/`version_code`,
   `running`/`pid`, `foreground`.
-- `app_foreground {}` — JSON with the component and package in front.
-- `app_clear_data {"package": "..."}` — `pm clear` (fresh install state, stops the app).
+- `app_foreground {}`, JSON with the component and package in front.
+- `app_clear_data {"package": "..."}`, `pm clear` (fresh install state, stops the app).
 - `app_permission {"package": "...", "permission": "android.permission.CAMERA", "action": "grant"|"revoke"}`.
-- `open_url {"url": "myapp://settings", "package": "com.example.app"}` — ACTION_VIEW intent
+- `open_url {"url": "myapp://settings", "package": "com.example.app"}`, ACTION_VIEW intent
   (optional package), answers with the next screen.
-- `apk_info {"path": "/abs/path/app.apk"}` — inspect a local APK like Android Studio's APK
+- `apk_info {"path": "/abs/path/app.apk"}`, inspect a local APK like Android Studio's APK
   Analyzer (no device needed): `package`, `version_name`, `version_code`, `min_sdk`,
   `target_sdk`, `debuggable`, `permissions`, `bytes`.
 
@@ -156,22 +159,22 @@ device Pixel_10 · 1080x2424 · com.android.settings/.Settings
   fallback target by text or `id:` (or coordinates) instead of `@eN`.
 - **Actions answer with the next screen.** `tap`, `long_press`, `swipe`, `scroll`, `type_text`,
   `key`, `app_launch` and `app_terminate` sleep `settle_ms` (default 450 ms), take a fresh snapshot
-  and answer with an action line plus the screen — or `The screen did not change.` when the
+  and answer with an action line plus the screen, or `The screen did not change.` when the
   snapshot is identical to the previous one (saves tokens). `after: "diff"` answers only changed
   lines (`+` new, `-` gone); `after: "none"` answers just the action line. Pass `after: "none"` and
   call `snapshot` yourself if you prefer.
 - **Targets** work for `tap`, `long_press` and `type_text.target`:
-  - `@e3` — ref from the last snapshot
-  - `id:sign_in` or `id:com.example.app:id/sign_in` — resource-id exact or suffix after `/`
+  - `@e3`, ref from the last snapshot
+  - `id:sign_in` or `id:com.example.app:id/sign_in`, resource-id exact or suffix after `/`
   - visible text or content description: exact match first, then prefix, then substring
     (case-insensitive), preferring tappable/editable elements.
   - or pass numeric pixel coordinates as `x` and `y` (with no `target`).
   If nothing matches, the error lists visible labels.
 - **More gestures**: `double_tap {"target": "item"}`; `drag {"from": "row title", "to": "x,y"}`
   (press, hold 600 ms, move, release; `hold_ms`/`duration_ms`); `scroll_to {"target": "Battery"}`
-  scrolls down (or `direction` up/left/right) until the target is visible — it does not tap it, so
+  scrolls down (or `direction` up/left/right) until the target is visible, it does not tap it, so
   follow with `tap {"target": "Battery"}`. `fill` types a whole form in one call:
-  `fill {"fields": [{"target": "Email", "text": "me@example.com"}, {"target": "Password", "text": "secret"}], "submit": "Sign In"}` —
+  `fill {"fields": [{"target": "Email", "text": "me@example.com"}, {"target": "Password", "text": "secret"}], "submit": "Sign In"}` , 
   each field is tapped, cleared (`clear: false` keeps its text) and typed; `submit` optionally taps
   a final target, `submit_enter: true` presses Enter. It stops at the first failing field and names
   it plus the visible labels.
@@ -182,7 +185,7 @@ device Pixel_10 · 1080x2424 · com.android.settings/.Settings
   API 31+ for `input keycombination`), `"submit": true` to press Enter (IME action) afterwards.
   `type_text` sends ASCII through `adb shell input text` (spaces are handled); non-ASCII text and
   characters like emoji do not work through `input text`.
-- **Keys**: `key {"key": "back"}` — names: `back`, `home`, `enter`, `tab`, `delete`, `escape`,
+- **Keys**: `key {"key": "back"}`, names: `back`, `home`, `enter`, `tab`, `delete`, `escape`,
   `up`, `down`, `left`, `right`, `menu`, `app_switch`, `power`, `volume_up`, `volume_down`,
   `space`, `move_end`, `move_home`, `camera`; also `KEYCODE_*`, numeric keycodes, or one letter/digit.
 - **Scrolling**: `scroll {"direction": "down"}` reveals content further down (finger swipes up);
@@ -204,13 +207,13 @@ expect {"target": "Error", "gone": true}
 wait {"seconds": 2}                                // let something load between steps (max 30)
 ```
 
-- `wait_idle {}` polls snapshots until two in a row are identical — use it after launching an app
+- `wait_idle {}` polls snapshots until two in a row are identical, use it after launching an app
   or opening a heavy screen instead of `wait {"seconds": 2}` (default timeout 8 s).
 - `wait_for` polls a fresh snapshot every ~350 ms until the target matches (or is absent with
   `gone: true`) and at least `timeout_s` (default 10) elapses, then returns `FAIL (isError)` with
   the screen as it was. `expect` is the same check with timeout 0 unless `timeout_s` is given.
   `contains` additionally requires the matched element's text/description to contain a substring.
-  A missing target's error lists visible labels — read it before guessing another selector.
+  A missing target's error lists visible labels, read it before guessing another selector.
 - `batch` runs several tools in one call:
   `batch {"steps": [{"tool": "tap", "args": {"target": "Sign in"}}, {"tool": "type_text", "args": {"text": "hi"}}, {"tool": "expect", "args": {"target": "Home", "timeout_s": 10}}]}`
   Every step is validated (known tool, required arguments) before the first one runs; the batch
@@ -220,14 +223,14 @@ wait {"seconds": 2}                                // let something load between
 ## 5. Screenshots (only when pixels matter)
 
 `snapshot` reads accessibility nodes. WebViews, games, video surfaces, custom canvases and some
-Flutter/Compose elements may show few or no nodes — if a snapshot is empty or thin, take
+Flutter/Compose elements may show few or no nodes, if a snapshot is empty or thin, take
 `screenshot {"path": "/tmp/screen.png"}` (default path: system temp dir `avd-<name>-screen.png`).
 It returns the saved path. Add `"inline": true` to also get the PNG as image content in the MCP
 result (for vision-capable clients). Look at layout, colours, images or rendering there; use
 snapshot for everything else. `screen_record {"seconds": 5}` records an MP4 with `screenrecord`
 (blocking) and returns its local path. Use `files_list`, `read_file`, `delete_file`, `make_dir`,
 `push_file` and `pull_file` for device storage (e.g. `/sdcard/Download`); `read_file` is capped at
-`max_bytes` (default 64 KB) and refuses binary files — use `pull_file` for those.
+`max_bytes` (default 64 KB) and refuses binary files, use `pull_file` for those.
 
 ## 6. Logs
 
@@ -301,12 +304,12 @@ prefer the dedicated tools when one exists.
 
 - **Boot is slow**: a cold boot or first boot of a new image can take 1-3 minutes; warm boots
   15-45 s. `avd_start` blocks until booted by default. If boot times out, check
-  `avd_status`/`logcat` — the process may have exited (KVM missing, no disk space, wrong ABI).
+  `avd_status`/`logcat`, the process may have exited (KVM missing, no disk space, wrong ABI).
 - **The lock screen can block snapshots**: if `snapshot` shows a PIN/pattern/lock screen, swipe up
   and use `key {"key": "enter"}` or the lock-screen elements; headless launches usually boot
   already unlocked when no lock is set.
 - **`uiautomator` dumps what is on screen**: offscreen list items are absent; scroll, then
-  snapshot. Animations mid-flight change bounds — wait and snapshot again.
+  snapshot. Animations mid-flight change bounds, wait and snapshot again.
 - **Destructive tools**: `avd_delete`, `avd_wipe` and `avd_edit` change the user's AVDs. Never
   delete or wipe an AVD you did not create unless the user asked. `avd_wipe` refuses while running.
 - **One emulator per AVD**: `avd_start` fails for an already-running AVD; use `avd_status` first.

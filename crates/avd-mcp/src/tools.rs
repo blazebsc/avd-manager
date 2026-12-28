@@ -959,7 +959,7 @@ pub fn tool_specs() -> Vec<Value> {
     // --- physical devices and wireless ADB
     add(
         "devices_list",
-        "List every device adb sees right now - running emulators (with their AVD name) and physical phones/tablets over USB or Wi-Fi - with serial, state, model, product and transport id. Returns JSON.",
+        "List every device adb sees right now - running emulators (with their AVD name) and physical phones/tablets over USB or Wi-Fi - with serial, state, model, product and transport id, plus `wireless_discovered` (devices advertising Wireless debugging via adb mDNS). Returns JSON.",
         schema(json!({}), &[]),
     );
     add(
@@ -2789,8 +2789,12 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                     v
                 })
                 .collect();
+            let wireless = device::mdns_services(&sdk);
             Ok(Outcome::json(json!({
-                "schema": 1, "count": list.len(), "devices": list,
+                "schema": 1,
+                "count": list.len(),
+                "devices": list,
+                "wireless_discovered": wireless,
             })))
         }
         "adb_pair" => {

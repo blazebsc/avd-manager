@@ -1,9 +1,11 @@
 //! Rune view code for AVD Manager: the window, dialogs, package browser and toasts.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use rune::{
-    Cx, El, PointerButton, PointerEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text,
+    Cx, El, PointerButton, PointerEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer,
+    text,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Field, Kit, Progress, Select,
@@ -11,17 +13,17 @@ use rune_kit::{
 };
 
 use avd_core::avd::Avd;
-use avd_core::device::{AdbDeviceInfo, RunningEmulator};
+use avd_core::device::{AdbDeviceInfo, MdnsService, RunningEmulator};
 use avd_core::packages;
 
 use crate::{
     ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, State,
     cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
     close_selects, control_command, control_key, control_rotate, control_screenshot,
-    control_scroll, map_pointer, open_control, open_create, open_edit, open_packages, open_pair,
-    reload_packages, request_action, request_refresh, send_control_text, set_device_choice,
-    set_image_choice, start_install, start_setup, submit_form, submit_pair, toggle_device_open,
-    toggle_image_open,
+    control_scroll, map_composed_pointer, open_control, open_create, open_edit, open_packages,
+    open_pair, reload_packages, request_action, request_refresh, send_control_text,
+    set_device_choice, set_image_choice, start_install, start_setup, submit_form, submit_pair,
+    toggle_device_open, toggle_image_open,
 };
 
 pub const SDK_MISSING: &str = "Android SDK not found. Set ANDROID_HOME to an SDK folder that has \
@@ -41,9 +43,10 @@ fn row_title_style() -> TextStyle {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
+    let window_size = cx.window_size();
     let mut layer: Vec<El> = Vec::new();
     let body = if s.control.is_some() {
-        control_page(s, &k)
+        control_page(s, &k, window_size)
     } else {
         main_body(s, &k)
     };
@@ -254,6 +257,34 @@ fn content(s: &State, k: &Kit) -> El {
                             .children(physical.iter().map(|d| physical_row(d, k))),
                     );
             }
+            let wireless: Vec<&MdnsService> = data.mdns.iter().collect();
+            if !wireless.is_empty() {
+                list = list
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .pt(10.0)
+                            .child(
+                                text("Available for Wi-Fi pairing")
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(
+                                text("discovered on the network")
+                                    .font(k.ty.text_xsmall)
+                                    .color(k.c.text_faint),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("wireless-list")
+                            .w_full()
+                            .gap(8.0)
+                            .children(wireless.iter().map(|service| mdns_row(service, k))),
+                    );
+            }
             col()
                 .key("list-viewport")
                 .w_full()
@@ -460,15 +491,24 @@ fn setup_progress(s: &State, k: &Kit) -> El {
 
 // ---------------------------------------------------------------- live emulator control page
 
-fn control_page(s: &State, k: &Kit) -> El {
+fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
     let Some(control) = &s.control else {
         return main_body(s, k);
     };
-    let running = s
-        .data
-        .as_ref()
-        .is_some_and(|d| d.running.iter().any(|r| r.avd == control.avd));
+    let running = s.data.as_ref().is_some_and(|d| {
+        d.adb
+            .iter()
+            .any(|x| x.serial == control.serial && x.state == "device")
+    });
     let live = running && control.error.is_none();
+    // Size the framed preview to the window: as tall as fits, less when the window is narrow.
+    let aspect = control.frame_aspect.clamp(0.2, 3.0);
+    let avail_h = (window_size.1 - 128.0).max(200.0);
+    let avail_w = (window_size.0 - 372.0 - 30.0 - 76.0).max(140.0);
+    let preview_h = (avail_w / aspect).min(avail_h).max(180.0).round();
+    control
+        .target_height
+        .store(preview_h as u32, Ordering::Relaxed);
     let header = row()
         .key("control-header")
         .w_full()
@@ -545,18 +585,22 @@ fn control_page(s: &State, k: &Kit) -> El {
                         .key("control-layout")
                         .gap(30.0)
                         .center_y()
-                        .child(control_preview(control, k))
+                        .child(control_preview(control, k, preview_h))
                         .child(control_panel(control, k)),
                 ),
         )
 }
 
-fn control_preview(control: &Control, k: &Kit) -> El {
+fn control_preview(control: &Control, k: &Kit, preview_h: f32) -> El {
+    let aspect = control.frame_aspect.clamp(0.2, 3.0);
+    let framed = control.screen_rect.0 > 0.001
+        || control.screen_rect.1 > 0.001
+        || control.screen_rect.2 < 0.999
+        || control.screen_rect.3 < 0.999;
     let screen = match &control.frame {
         Some(pixels) => el()
             .key("device-screen")
-            .h(540.0)
-            .radius(18.0)
+            .h(preview_h)
             .pixels(pixels)
             .on_any_press(
                 |s: &mut State, button: PointerButton, p: PointerEvent, _tx: &mut Tx| {
@@ -569,21 +613,22 @@ fn control_preview(control: &Control, k: &Kit) -> El {
                     if control.frame.is_none() || control.error.is_some() {
                         return;
                     }
-                    let (x, y) = map_pointer(
-                        p.x,
-                        p.y,
-                        p.w,
-                        p.h,
-                        control.device_size.0,
-                        control.device_size.1,
-                    );
-                    control_command(s, ControlCmd::Tap(x, y));
+                    let (nx, ny) = if p.w > 0.0 && p.h > 0.0 {
+                        (p.x / p.w, p.y / p.h)
+                    } else {
+                        return;
+                    };
+                    if let Some((x, y)) =
+                        map_composed_pointer(nx, ny, control.screen_rect, control.device_size)
+                    {
+                        control_command(s, ControlCmd::Tap(x, y));
+                    }
                 },
             ),
         None => el()
             .key("device-placeholder")
-            .w(243.0)
-            .h(540.0)
+            .w((preview_h * aspect).round())
+            .h(preview_h)
             .radius(18.0)
             .fill(k.c.layer_02)
             .center()
@@ -599,12 +644,17 @@ fn control_preview(control: &Control, k: &Kit) -> El {
                     ),
             ),
     };
-    el().key("device-bezel")
-        .padding(10.0)
-        .radius(26.0)
-        .fill(k.c.bg_base)
-        .border(1.0, k.c.border_base)
-        .child(screen)
+    if framed {
+        // The composited skin already includes the device bezel and transparent corners.
+        el().key("device-bezel").child(screen)
+    } else {
+        el().key("device-bezel")
+            .padding(10.0)
+            .radius(26.0)
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_base)
+            .child(screen.radius(18.0))
+    }
 }
 
 fn control_section(k: &Kit, title: &str, content: El) -> El {
@@ -993,6 +1043,69 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
                     ),
                 )
                 .child(actions),
+        )
+}
+
+fn use_mdns(s: &mut State, address: &str, pairing: bool) {
+    open_pair(s);
+    if let Some(form) = s.pair.as_mut() {
+        form.address = TextEdit::new(address.to_string());
+        if !pairing {
+            form.code = TextEdit::default();
+        }
+    }
+}
+
+fn mdns_row(d: &MdnsService, k: &Kit) -> El {
+    let pairing = d.service.contains("pairing");
+    let address = d.address.clone();
+    let action = if pairing {
+        Button::new("Pair…")
+    } else {
+        Button::new("Connect…")
+    };
+    col()
+        .key(format!("mdns-{}", d.address))
+        .w_full()
+        .gap(4.0)
+        .padding(12.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_base)
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(d.name.clone())
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {} pairing",
+                                d.address,
+                                if pairing { "needs a code" } else { "direct" }
+                            ))
+                            .font(k.ty.text_xsmall)
+                            .color(k.c.text_faint)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    action
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut State| use_mdns(s, &address, pairing))
+                        .build(k)
+                        .key(format!("mdns-use-{}", d.address)),
+                ),
         )
 }
 
@@ -1789,6 +1902,18 @@ mod tests {
             "Wi-Fi device gets a Disconnect button"
         );
         assert!(rt.find("control-device-192.168.1.42:37000").is_some());
+        assert!(
+            rt.find("wireless-list").is_some(),
+            "mDNS devices appear for Wi-Fi pairing"
+        );
+        assert!(rt.find("mdns-use-192.168.68.223:44433").is_some());
+
+        // "Connect…" on a discovered service prefills the pairing dialog address.
+        click(&mut rt, "mdns-use-192.168.68.223:44433");
+        rt.frame(0.0);
+        let pair = rt.state.pair.as_ref().expect("pair dialog opened");
+        assert_eq!(pair.address.text, "192.168.68.223:44433");
+        assert_eq!(pair.code.text, "");
     }
 
     #[test]

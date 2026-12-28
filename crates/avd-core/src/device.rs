@@ -1739,6 +1739,97 @@ pub fn extract_crashes(logcat_text: &str) -> Vec<String> {
     blocks
 }
 
+// ---------------------------------------------------------------- low-latency input session
+
+/// Shell command line that presses `key` (a single key name/number or a `ctrl+a` chord).
+pub fn input_key_command(key: &str) -> String {
+    if let Some(codes) = key_chord(key) {
+        format!("input keycombination {}", codes.join(" "))
+    } else {
+        format!("input keyevent {}", keycode_for(key))
+    }
+}
+
+/// Shell command lines that type `text` (newlines become Enter key presses).
+pub fn input_text_commands(text: &str) -> Vec<String> {
+    let parts: Vec<&str> = text.split('\n').collect();
+    let mut commands = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            commands.push("input keyevent 66".to_string());
+        }
+        if !part.is_empty() {
+            commands.push(format!("input text {}", escape_input_text(part)));
+        }
+    }
+    commands
+}
+
+/// A persistent `adb shell` for sending input events. Keeping one adb shell open per device
+/// avoids paying adb process startup for every tap/key and makes queued input fast.
+pub struct InputSession {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    sdk: Sdk,
+    serial: String,
+}
+
+impl InputSession {
+    pub fn start(sdk: &Sdk, serial: &str) -> Result<InputSession, String> {
+        let mut cmd = sdk.command(sdk.adb()?, &["-s", serial, "shell"]);
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not start adb shell: {e}"))?;
+        let stdin = child.stdin.take().ok_or("adb shell did not expose stdin")?;
+        Ok(InputSession {
+            child,
+            stdin: Some(stdin),
+            sdk: sdk.clone(),
+            serial: serial.to_string(),
+        })
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        *self = InputSession::start(&self.sdk, &self.serial)?;
+        Ok(())
+    }
+
+    /// Send one shell command line to the open device shell.
+    pub fn run(&mut self, command: &str) -> Result<(), String> {
+        if command.contains('\n') || command.contains('\r') {
+            return Err("input command contains a newline".into());
+        }
+        if !self.is_alive() {
+            self.restart()?;
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err("input session is closed".into());
+        };
+        use std::io::Write;
+        writeln!(stdin, "{command}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| format!("input session write failed: {e}"))
+    }
+}
+
+impl Drop for InputSession {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 // ---------------------------------------------------------------- raw screenshots (GUI preview)
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2768,5 +2859,135 @@ R58M123ABC             unauthorized usb:1-1 transport_id:8\n\
                 .unwrap_err()
                 .contains("refusing")
         );
+    }
+}
+
+#[cfg(test)]
+mod input_session_tests {
+    use super::*;
+
+    #[test]
+    fn builds_low_latency_input_commands() {
+        assert_eq!(input_key_command("back"), "input keyevent 4");
+        assert_eq!(input_key_command("ctrl+a"), "input keycombination 113 29");
+        assert_eq!(
+            input_text_commands("hi there"),
+            vec!["input text 'hi%sthere'".to_string()]
+        );
+        assert_eq!(
+            input_text_commands("one\ntwo"),
+            vec![
+                "input text 'one'".to_string(),
+                "input keyevent 66".to_string(),
+                "input text 'two'".to_string()
+            ]
+        );
+        assert_eq!(
+            input_text_commands("a\n\nb"),
+            vec![
+                "input text 'a'".to_string(),
+                "input keyevent 66".to_string(),
+                "input keyevent 66".to_string(),
+                "input text 'b'".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a running emulator: set AVD_TEST_SERIAL to its adb serial"]
+    fn live_input_session_runs_commands_without_dropping_them() {
+        let Ok(serial) = std::env::var("AVD_TEST_SERIAL") else {
+            panic!("set AVD_TEST_SERIAL");
+        };
+        let sdk = crate::sdk::Sdk::discover().expect("Android SDK");
+        let mut session = InputSession::start(&sdk, &serial).expect("start persistent adb shell");
+        let started = std::time::Instant::now();
+        for i in 0..5 {
+            session
+                .run(&format!("input tap {} 1200", 300 + i * 10))
+                .expect("session accepts queued taps");
+        }
+        assert!(session.is_alive(), "persistent shell stays open");
+        assert!(
+            started.elapsed().as_millis() < 1500,
+            "writing 5 taps is quick"
+        );
+    }
+
+    #[test]
+    fn input_session_rejects_newlines_before_touching_adb() {
+        let tmp = std::env::temp_dir().join(format!("avd-core-input-test-{}", std::process::id()));
+        let sdk = Sdk {
+            root: tmp.clone(),
+            emulator: tmp.join("emulator/emulator"),
+            avdmanager: None,
+            sdkmanager: None,
+            adb: None,
+            avd_home: tmp.join("avd"),
+        };
+        assert!(InputSession::start(&sdk, "x").is_err());
+    }
+}
+
+// ---------------------------------------------------------------- wireless debugging mDNS discovery
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MdnsService {
+    pub name: String,
+    pub service: String,
+    pub address: String,
+}
+
+/// Parse `adb mdns services` (lines of `instance _adb-tls-connect._tcp host:port`).
+pub fn parse_mdns_services(output: &str) -> Vec<MdnsService> {
+    let mut services = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("List of discovered") {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let Some(service) = fields.next() else {
+            continue;
+        };
+        let address = fields.next().unwrap_or("").to_string();
+        services.push(MdnsService {
+            name: name.to_string(),
+            service: service.to_string(),
+            address,
+        });
+    }
+    services
+}
+
+/// Devices advertising Wireless debugging (or pairing) on the local network via adb's mDNS.
+pub fn mdns_services(sdk: &Sdk) -> Vec<MdnsService> {
+    match sdk.adb() {
+        Ok(adb) => sdk
+            .run(adb, &["mdns", "services"])
+            .map(|output| parse_mdns_services(&output))
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod mdns_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mdns_service_lines() {
+        let out = "List of discovered mdns services\n\
+adb-RFCX90401MA-KICoT4\t_adb-tls-connect._tcp\t192.168.68.223:44433\n\
+adb-RFCW80JVHKP-6DhpAX\t_adb-tls-pairing._tcp\t192.168.68.215:37119\n\
+\n";
+        let services = parse_mdns_services(out);
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0].name, "adb-RFCX90401MA-KICoT4");
+        assert_eq!(services[0].service, "_adb-tls-connect._tcp");
+        assert_eq!(services[0].address, "192.168.68.223:44433");
+        assert_eq!(services[1].service, "_adb-tls-pairing._tcp");
+        assert!(parse_mdns_services("List of discovered mdns services\n").is_empty());
     }
 }

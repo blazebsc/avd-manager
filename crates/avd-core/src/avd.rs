@@ -552,6 +552,28 @@ pub fn clone_avd(sdk: &Sdk, name: &str, new_name: &str) -> Result<Avd, String> {
     Ok(avd_from_files(new_name, &new_dir))
 }
 
+/// Directory of the SDK device-frame skin for an AVD (`skin.path`, `skin.name` or
+/// `hw.device.name` looked up under `<sdk>/skins`), when it exists and has a `layout` file.
+pub fn skin_dir(sdk: &Sdk, name: &str) -> Option<PathBuf> {
+    let dir = avd_dir(sdk, name).ok()?;
+    let config = read_ini(&dir.join("config.ini"));
+    if let Some(path) = config.get("skin.path").filter(|p| !p.trim().is_empty()) {
+        let path = PathBuf::from(path.trim());
+        if path.join("layout").is_file() {
+            return Some(path);
+        }
+    }
+    for key in ["skin.name", "hw.device.name"] {
+        if let Some(skin) = config.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let path = sdk.root.join("skins").join(skin);
+            if path.join("layout").is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// Snapshots saved in an AVD's `snapshots/` folder (works while stopped; the folder is also
 /// present while running).
 pub fn avd_snapshots(sdk: &Sdk, name: &str) -> Result<Vec<SnapshotInfo>, String> {
@@ -703,6 +725,37 @@ mod tests {
             "{error}"
         );
         assert!(delete_snapshot(&sdk, "Demo", "../config.ini").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finds_the_skin_directory_for_an_avd() {
+        let tmp = env::temp_dir().join(format!("avd-core-skin-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sdk = fake_sdk(&tmp);
+        let avd_dir = tmp.join("Demo.avd");
+        std::fs::create_dir_all(&avd_dir).unwrap();
+        std::fs::write(
+            tmp.join("Demo.ini"),
+            format!("path={}\n", avd_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(avd_dir.join("config.ini"), "skin.name=pixel_demo\n").unwrap();
+        assert_eq!(skin_dir(&sdk, "Demo"), None, "no skins folder yet");
+        let skin = tmp.join("skins/pixel_demo");
+        std::fs::create_dir_all(&skin).unwrap();
+        std::fs::write(skin.join("layout"), "parts { }\n").unwrap();
+        assert_eq!(skin_dir(&sdk, "Demo"), Some(skin.clone()));
+        // An explicit skin.path pointing at another skin wins.
+        let custom = tmp.join("custom-skin");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("layout"), "parts { }\n").unwrap();
+        std::fs::write(
+            avd_dir.join("config.ini"),
+            format!("skin.name=pixel_demo\nskin.path={}\n", custom.display()),
+        )
+        .unwrap();
+        assert_eq!(skin_dir(&sdk, "Demo"), Some(custom));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

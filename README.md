@@ -1,8 +1,8 @@
 # AVD Manager
 
-An end-to-end Android emulator manager and setuper for Linux — without Android Studio. It installs
+An end-to-end Android emulator manager and setuper for Linux, without Android Studio. It installs
 the Android SDK tools, emulator, platform-tools and system images, creates and boots AVDs, and lets
-you watch and control the running emulator — with a native GUI for humans and an MCP server for
+you watch and control the running emulator, with a native GUI for humans and an MCP server for
 coding agents.
 
 | Binary | What it is |
@@ -24,7 +24,7 @@ alongside AVDs created by Android Studio.
 | --- | --- |
 | ![Create dialog](docs/create.png) | ![SDK packages](docs/packages.png) |
 
-Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port — USB phones appear automatically once USB debugging is authorized:
+Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones appear automatically once USB debugging is authorized, and phones advertising Wireless debugging on the network are listed under "Available for Wi-Fi pairing" (from `adb mdns services`):
 
 ![Pair or connect](docs/pair.png)
 
@@ -34,27 +34,38 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port — USB phone
 
 - Lists every AVD in `~/.android/avd` (or `$ANDROID_AVD_HOME`) with its image, API, ABI, RAM, cores,
   disk and device profile; running state refreshes every 2 seconds via `adb`.
-- **Start / Cold boot / Stop** — spawns `emulator -avd <name>` detached (`-no-snapshot-load` for a
+- **Start / Cold boot / Stop**: spawns `emulator -avd <name>` detached (`-no-snapshot-load` for a
   cold boot); stops with `adb emu kill`.
-- **New AVD** — pick a device profile (from `avdmanager list device`), an installed system image,
+- **New AVD**: pick a device profile (from `avdmanager list device`), an installed system image,
   RAM, cores and storage; creates the AVD with `avdmanager` and patches `config.ini`.
-- **Edit** — change RAM, CPU cores and internal storage in place.
-- **Wipe / Delete** — with a confirmation dialog. Wipe removes userdata, cache and snapshots while
+- **Edit**: change RAM, CPU cores and internal storage in place.
+- **Wipe / Delete**: with a confirmation dialog. Wipe removes userdata, cache and snapshots while
   the AVD is stopped; delete removes the AVD through `avdmanager`.
-- **Control** — click **Control** on a running AVD or a connected phone to open a live view of its
-  screen (refreshed about once a second): click the preview to tap, use Rotate / Screenshot /
-  Vol − / Vol +, Back / Home / Recents / Power, Enter / Delete / Tab / Esc, scroll up/down, and type
-  text or text + Enter into the focused field. **Stop emulator** and **← Devices** are in the header.
-- **Physical devices** — USB phones/tablets appear in a **Physical devices** list (with model,
+- **Control**: click **Control** on a running AVD or a connected phone to open a live view of its
+  screen. Emulators are drawn inside their Android SDK device bezel (`<sdk>/skins/<device>`:
+  Pixel 10, Pixel Tablet, TV, Wear, ...) including the camera cutout and glass overlay; devices
+  without a skin (physical phones) use a simple rounded bezel. The preview resizes with the window:
+  it is as tall as the window allows and shrinks to fit narrow windows. Clicks on the bezel are
+  ignored and clicks on the screen map through the frame geometry to device pixels. Controls:
+  Rotate, Screenshot, Vol −, Vol +, Back, Home, Recents, Power, Enter, Delete, Tab, Esc, Scroll
+  up/down, and text or text + Enter. **Stop emulator** and **← Devices** are in the header.
+- **Low-latency input**: input commands are queued in order (no dropped taps) and sent through
+  one persistent `adb shell` per device instead of starting adb for every tap; the capture worker
+  is nudged to take a fresh frame as soon as input is sent. The preview still takes about a second
+  per raw screenshot, so the screen updates after the next capture, not after a 3 second wait.
+- **Physical devices**: USB phones/tablets appear in a **Physical devices** list (with model,
   serial, USB/Wi-Fi and ready state; unauthorized devices show the state and the USB-debugging
   hint). Network devices have **Disconnect**; all ready devices have **Control**.
   **Connect device…** opens a dialog to *Pair* (`adb pair` with the Wireless debugging pairing
   address + code) or *Connect* (`adb connect` to the IP:port). **Refresh** rescans adb.
-- **SDK packages** — a Device-Manager-style downloader: browse system images for this machine's ABI
+- **Available for Wi-Fi pairing**: devices advertising Wireless debugging on the local network
+  (`adb mdns services`) are listed below the physical devices; **Connect…** / **Pair…** prefills
+  the address in the dialog so one click connects or starts pairing.
+- **SDK packages**: a Device-Manager-style downloader: browse system images for this machine's ABI
   and the `emulator` / `platform-tools` runtime tools, install them with `sdkmanager` (licenses are
   accepted automatically), with a progress bar and Cancel. Downloaded images appear in the New AVD
   dialog immediately.
-- **Automatic setup** — when no SDK is found, the app checks Java, `/dev/kvm`, `curl`, `unzip` and
+- **Automatic setup**: when no SDK is found, the app checks Java, `/dev/kvm`, `curl`, `unzip` and
   free disk space, then **Set up automatically** downloads Google's command-line tools, installs the
   emulator, platform-tools and a system image, creates a Pixel AVD and boots it, with a progress
   bar and Cancel. When an SDK exists but no AVDs do, **Quick setup** does the same in one click.
@@ -78,7 +89,7 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port — USB phone
   (llvmpipe) for the GUI.
 - [Rust](https://rustup.rs) 1.99 or newer (the Rune framework's minimum).
 - An Android SDK with `emulator`, `cmdline-tools` (`avdmanager`, `sdkmanager`) and
-  `platform-tools` (`adb`), plus a system image per AVD you want to boot — or let the built-in
+  `platform-tools` (`adb`), plus a system image per AVD you want to boot, or let the built-in
   setup install all of that for you. Java is needed by the SDK's `sdkmanager`/`avdmanager`
   (OpenJDK 17+); `curl` and `unzip` are needed only for the initial command-line-tools download.
 - `/dev/kvm` for hardware-accelerated emulators (recommended; the emulator is very slow without it).
@@ -184,7 +195,8 @@ avd-mcp skill install --dir ./my-skills # one folder
 
 - Device tools take `avd`: a running AVD name **or** any adb serial (`emulator-5554`, a USB phone
   serial from `devices_list`, or a Wi-Fi `host:port` from `adb_connect`). Omit it when exactly one
-  device is connected, or set `AVD_MCP_AVD`.
+  device is connected, or set `AVD_MCP_AVD`. `devices_list` also returns `wireless_discovered`
+  (mDNS services advertising Wireless debugging on the network).
 - Physical phones: enable Developer options → USB debugging (accept the RSA prompt) or Wireless
   debugging; `adb_pair` with the pairing address + code, then `adb_connect` with the IP:port from
   the main Wireless debugging screen. Unauthorized or offline devices are named with their state
@@ -226,7 +238,7 @@ shell fallback; target by text, `id:` or coordinates there. Within one MCP sessi
 - **Running state** comes from `adb devices` plus `adb -s emulator-NNNN emu avd name`, so it also
   sees emulators started outside the app (including from Android Studio).
 - **Screen snapshots** run `uiautomator dump` and render nodes with text, content descriptions, or
-  interactive/resource-id attributes. WebViews, games and custom canvases may show few nodes — take
+  interactive/resource-id attributes. WebViews, games and custom canvases may show few nodes; take
   a `screenshot` then. Snapshots take about 1–3 seconds on a typical emulator (longer right after a
   screen transition, where an empty dump is retried automatically).
 - **Refs**: a `@eN` ref stays with an element while it is on screen with the same text/resource-id;
@@ -238,10 +250,21 @@ shell fallback; target by text, `id:` or coordinates there. Within one MCP sessi
   SHA-1 and unpacks it into `<root>/cmdline-tools/latest`; `quick_setup` then installs the
   emulator, platform-tools and an image, creates the AVD and boots it, reporting progress. A
   partial `Sdk` (`Sdk::partial`) lets `sdkmanager` run before `emulator/` exists.
-- **Live control** uses `adb exec-out screencap` raw frames (parsed and area-downscaled to 270 px
-  wide in `avd-core`), refreshed about once a second while the control page is open. Pointer
-  positions on the preview map proportionally to device pixels for `input tap`; keys, scroll and
-  text go through the same `avd-core` input functions as the MCP tools.
+- **Live control and device bezels**: `avd-core/src/skin.rs` parses the SDK skin `layout` files
+  (background/foreground art, display rectangle, offsets, landscape/portrait layouts), decodes the
+  WebP/PNG frame art with the `image` crate, draws the raw screen frame through the frame art
+  (rotating the frame when the device orientation differs from the layout) and returns the
+  normalized screen rectangle. Pointer positions over the preview map through that rectangle to
+  device pixels, so bezel clicks do nothing. The capture worker composes at the window-dependent
+  `target_height`; the view recomputes it from `Cx::window_size()` on every render, so the framed
+  device grows and shrinks with the window. Without a skin (physical phones, unknown devices) it
+  falls back to a plain rounded bezel with direct area-downscaled frames.
+- **Low-latency input**: the control page keeps a dedicated input thread with an ordered queue
+  (`ControlCmd`) and a persistent `adb shell` (`device::InputSession`); tap, swipe, key chords and
+  text are written as shell lines (`input tap`, `input keyevent`, `input keycombination`,
+  `input text`). After each command it signals a condvar that wakes the capture thread for an
+  immediate fresh frame. If the persistent shell dies it restarts, then falls back to one-shot adb
+  commands.
 - **Rune** is pinned to an exact `dev` revision in the workspace `Cargo.toml`; all Rune
   dependencies (`rune`, `rune-kit`) must share that same URL and `rev` (see "Bumping Rune" below).
 
@@ -267,8 +290,8 @@ make screenshots                # regenerate docs/*.png from the demo scenes
 ```
 
 The GUI tests drive the real Rune element tree headlessly (`App::headless_runtime`): they click
-buttons by key and assert on state — no display required. The MCP tests spawn the built binary and
-speak JSON-RPC over pipes — no Android SDK required.
+buttons by key and assert on state, with no display required. The MCP tests spawn the built binary and
+speak JSON-RPC over pipes, with no Android SDK required.
 
 ### Bumping Rune
 
@@ -290,7 +313,7 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
 | Device Explorer / file transfer | MCP `files_list`, `read_file`, `delete_file`, `make_dir`, `push_file`, `pull_file` |
 | APK Analyzer (manifest, versions, SDKs, permissions, size) + install | MCP `apk_info`, `app_install` |
 | App management (launch, force stop, clear data, permissions, deep links) | MCP `app_*`, `open_url` |
-| Code editor, Gradle builds, debugger, CPU/memory profilers, Layout Inspector, Compose previews, test runner | Out of scope — this is a device/emulator/SDK manager, not an IDE |
+| Code editor, Gradle builds, debugger, CPU/memory profilers, Layout Inspector, Compose previews, test runner | Out of scope: this is a device/emulator/SDK manager, not an IDE |
 
 ## Notes and limitations
 

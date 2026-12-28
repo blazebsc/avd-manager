@@ -9,3 +9,4 @@ rust-version.workspace = true
 
 [dependencies]
 serde = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["webp", "png"] }

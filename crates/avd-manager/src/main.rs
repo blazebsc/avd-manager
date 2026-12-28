@@ -6,9 +6,9 @@
 mod view;
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use rune::{App, AppSpec, Latest, Pixels, TextEdit, Tx, Waker};
@@ -18,6 +18,7 @@ use avd_core::device;
 use avd_core::packages;
 use avd_core::sdk::Sdk;
 use avd_core::setup;
+use avd_core::skin::{Skin, SkinLayout};
 
 pub const REFRESH_SECS: f64 = 2.0;
 
@@ -28,6 +29,8 @@ pub struct Data {
     pub running: Vec<device::RunningEmulator>,
     /// Every device adb sees (emulators and physical phones over USB or Wi-Fi).
     pub adb: Vec<device::AdbDeviceInfo>,
+    /// Devices advertising Wireless debugging on the local network (adb mDNS).
+    pub mdns: Vec<device::MdnsService>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,8 +227,13 @@ pub enum FrameMsg {
         height: u32,
         rgba: Vec<u8>,
         device: (u32, u32),
+        screen_rect: (f32, f32, f32, f32),
     },
     Error(String),
+    Notice {
+        message: String,
+        error: bool,
+    },
 }
 
 pub enum ControlCmd {
@@ -256,15 +264,23 @@ pub struct PairForm {
     pub busy: bool,
 }
 
-/// Live screen preview and controls for one running emulator.
+/// Live screen preview and controls for one running emulator or physical device.
 pub struct Control {
     pub avd: String,
     pub display: String,
     pub serial: String,
     pub rx: Receiver<FrameMsg>,
+    /// Queued input commands, consumed in order by the input worker thread.
+    pub commands: Sender<ControlCmd>,
     pub stop: Arc<AtomicBool>,
     pub frame: Option<Pixels>,
     pub device_size: (u32, u32),
+    /// Screen area inside the preview image, as fractions (x, y, w, h); the rest is the bezel.
+    pub screen_rect: (f32, f32, f32, f32),
+    /// Preview width / height, including the device frame.
+    pub frame_aspect: f32,
+    /// Height in points the capture worker should compose the preview at.
+    pub target_height: Arc<AtomicU32>,
     pub error: Option<String>,
     pub text: TextEdit,
 }
@@ -294,7 +310,6 @@ pub struct State {
     pub env_loader: Latest<setup::EnvReport>,
 
     pub control: Option<Control>,
-    pub control_action: Latest<Result<Option<String>, String>>,
 
     pub pair: Option<PairForm>,
     pub pair_action: Latest<Result<String, String>>,
@@ -337,7 +352,6 @@ impl Default for State {
             env: None,
             env_loader: Latest::default(),
             control: None,
-            control_action: Latest::default(),
             pair: None,
             pair_action: Latest::default(),
             setup_job: None,
@@ -373,11 +387,13 @@ fn load_data() -> Data {
             let avds = avd::list_avds(&sdk.avd_home);
             let running = device::running_emulators(&sdk);
             let adb = device::adb_devices_long(&sdk).unwrap_or_default();
+            let mdns = device::mdns_services(&sdk);
             Data {
                 sdk: Some(sdk),
                 avds,
                 running,
                 adb,
+                mdns,
             }
         }
         None => Data {
@@ -385,6 +401,7 @@ fn load_data() -> Data {
             avds: Vec::new(),
             running: Vec::new(),
             adb: Vec::new(),
+            mdns: Vec::new(),
         },
     }
 }
@@ -451,19 +468,45 @@ pub fn request_refresh(s: &mut State) {
 
 // ---------------------------------------------------------------- live emulator control
 
-/// Map pointer coordinates inside the preview image (local points + element size) to device
-/// pixels on the emulator screen.
-pub fn map_pointer(x: f32, y: f32, w: f32, h: f32, dw: u32, dh: u32) -> (i32, i32) {
-    if w <= 0.0 || h <= 0.0 || dw == 0 || dh == 0 {
-        return (0, 0);
+/// Map normalized pointer coordinates over the preview image (0..1) to device pixels, using
+/// the screen area inside the device bezel. Returns `None` for clicks on the bezel.
+pub fn map_composed_pointer(
+    nx: f32,
+    ny: f32,
+    screen_rect: (f32, f32, f32, f32),
+    device: (u32, u32),
+) -> Option<(i32, i32)> {
+    let (rx, ry, rw, rh) = screen_rect;
+    if rw <= 0.0 || rh <= 0.0 || device.0 == 0 || device.1 == 0 {
+        return None;
     }
-    let px = ((x / w) * dw as f32)
-        .clamp(0.0, dw.saturating_sub(1) as f32)
-        .round() as i32;
-    let py = ((y / h) * dh as f32)
-        .clamp(0.0, dh.saturating_sub(1) as f32)
-        .round() as i32;
-    (px, py)
+    let u = (nx - rx) / rw;
+    let v = (ny - ry) / rh;
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    Some((
+        (u * (device.0 - 1) as f32).round() as i32,
+        (v * (device.1 - 1) as f32).round() as i32,
+    ))
+}
+
+type Composed = (u32, u32, Vec<u8>, (f32, f32, f32, f32));
+
+fn fallback_compose(raw: &device::RawFrame, target_height: u32) -> Result<Composed, String> {
+    if raw.width == 0 || raw.height == 0 {
+        return Err("empty screenshot".into());
+    }
+    let target_w = ((raw.width as u64 * target_height as u64 + raw.height as u64 / 2)
+        / raw.height as u64)
+        .max(1) as u32;
+    let scaled = device::downscale_rgba(raw, target_w);
+    Ok((
+        scaled.width,
+        scaled.height,
+        scaled.rgba,
+        (0.0, 0.0, 1.0, 1.0),
+    ))
 }
 
 pub fn open_control(s: &mut State, key: &str) {
@@ -513,57 +556,244 @@ pub fn open_control(s: &mut State, key: &str) {
         );
         return;
     };
+    let is_emulator = data.running.iter().any(|r| r.avd == key);
+    let skin_dir = if is_emulator {
+        avd::skin_dir(&sdk, key)
+    } else {
+        None
+    };
+    let initial_aspect = skin_dir
+        .as_ref()
+        .and_then(|dir| SkinLayout::parse(dir, false).ok())
+        .map(|layout| layout.layout_width as f32 / layout.layout_height.max(1) as f32)
+        .unwrap_or(0.5);
     let (tx, rx) = mpsc::channel::<FrameMsg>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_thread = stop.clone();
+    let target_height = Arc::new(AtomicU32::new(520));
+    let nudge: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
     let waker = s.waker.clone();
-    let serial_thread = serial.clone();
-    let sdk_thread = sdk.clone();
-    std::thread::spawn(move || {
-        loop {
-            if stop_thread.load(Ordering::Relaxed) {
-                break;
-            }
-            match device::screenshot_raw(&sdk_thread, &serial_thread) {
-                Ok(raw) => {
-                    let scaled = device::downscale_rgba(&raw, 270);
-                    let message = FrameMsg::Frame {
-                        width: scaled.width,
-                        height: scaled.height,
-                        rgba: scaled.rgba,
-                        device: (raw.width, raw.height),
-                    };
-                    if tx.send(message).is_err() {
-                        break;
-                    }
-                    if let Some(wake) = &waker {
-                        wake();
-                    }
-                }
-                Err(error) => {
-                    let _ = tx.send(FrameMsg::Error(error));
-                    if let Some(wake) = &waker {
-                        wake();
-                    }
+
+    // Capture thread: raw screenshots, composited into the device bezel (when available).
+    {
+        let stop = stop.clone();
+        let waker = waker.clone();
+        let tx = tx.clone();
+        let sdk = sdk.clone();
+        let serial = serial.clone();
+        let target_height = target_height.clone();
+        let nudge = nudge.clone();
+        let skin_dir = skin_dir.clone();
+        std::thread::spawn(move || {
+            let mut skin: Option<Skin> = None;
+            let mut skin_device: (u32, u32) = (0, 0);
+            loop {
+                if stop.load(Ordering::Relaxed) {
                     break;
                 }
-            }
-            for _ in 0..3 {
-                if stop_thread.load(Ordering::Relaxed) {
-                    return;
+                match device::screenshot_raw(&sdk, &serial) {
+                    Ok(raw) => {
+                        let height = target_height.load(Ordering::Relaxed).max(120);
+                        let composed = if let Some(dir) = &skin_dir {
+                            let orientation_changed = skin_device != (0, 0)
+                                && ((skin_device.0 > skin_device.1) != (raw.width > raw.height));
+                            if skin.is_none() || orientation_changed {
+                                skin = Skin::load(dir, (raw.width, raw.height)).ok();
+                                skin_device = (raw.width, raw.height);
+                            }
+                            match &skin {
+                                Some(skin) => skin
+                                    .compose(&raw, height)
+                                    .map(|c| (c.width, c.height, c.rgba, c.screen_rect)),
+                                None => fallback_compose(&raw, height),
+                            }
+                        } else {
+                            fallback_compose(&raw, height)
+                        };
+                        match composed {
+                            Ok((width, height, rgba, screen_rect)) => {
+                                let message = FrameMsg::Frame {
+                                    width,
+                                    height,
+                                    rgba,
+                                    device: (raw.width, raw.height),
+                                    screen_rect,
+                                };
+                                if tx.send(message).is_err() {
+                                    break;
+                                }
+                                if let Some(wake) = &waker {
+                                    wake();
+                                }
+                            }
+                            Err(error) => {
+                                let _ = tx.send(FrameMsg::Error(error));
+                                if let Some(wake) = &waker {
+                                    wake();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(FrameMsg::Error(error));
+                        if let Some(wake) = &waker {
+                            wake();
+                        }
+                        break;
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(60));
+                // Rest briefly; an input command nudges the capture to start a fresh frame at once.
+                let (lock, cv) = &*nudge;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut guard, _) = cv
+                    .wait_timeout(guard, Duration::from_millis(110))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    *guard = false;
+                }
             }
-        }
-    });
+        });
+    }
+
+    // Input thread: one persistent adb shell for low-latency input, processed in order.
+    {
+        let sdk = sdk.clone();
+        let serial = serial.clone();
+        let stop = stop.clone();
+        let tx = tx.clone();
+        let nudge = nudge.clone();
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let mut session: Option<device::InputSession> = None;
+            while let Ok(cmd) = cmd_rx.recv() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut notice: Option<(String, bool)> = None;
+                let mut capture_now = false;
+                match &cmd {
+                    ControlCmd::Rotate => {
+                        let result = (|| -> Result<String, String> {
+                            let info = device::system_info(&sdk, &serial)?;
+                            let next = (info.rotation + 1) % 4;
+                            device::set_rotation(&sdk, &serial, next)?;
+                            let label = match next {
+                                0 => "portrait",
+                                1 => "landscape",
+                                2 => "upside down",
+                                _ => "reverse landscape",
+                            };
+                            Ok(format!("Rotated to {label}"))
+                        })();
+                        notice = Some(match result {
+                            Ok(message) => (message, false),
+                            Err(error) => (format!("Rotate failed: {error}"), true),
+                        });
+                        capture_now = true;
+                    }
+                    ControlCmd::Screenshot { path } => {
+                        match device::screenshot(&sdk, &serial, path) {
+                            Ok(saved) => {
+                                notice = Some((
+                                    format!("Screenshot saved to {}", saved.display()),
+                                    false,
+                                ))
+                            }
+                            Err(error) => {
+                                notice = Some((format!("Screenshot failed: {error}"), true))
+                            }
+                        }
+                    }
+                    _ => {
+                        let commands: Vec<String> = match &cmd {
+                            ControlCmd::Tap(x, y) => vec![format!("input tap {x} {y}")],
+                            ControlCmd::Key(key) => vec![device::input_key_command(key)],
+                            ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
+                                vec![format!("input swipe {x1} {y1} {x2} {y2} {ms}")]
+                            }
+                            ControlCmd::Type { text, enter } => {
+                                let mut lines = device::input_text_commands(text);
+                                if *enter {
+                                    lines.push("input keyevent 66".into());
+                                }
+                                lines
+                            }
+                            ControlCmd::Rotate | ControlCmd::Screenshot { .. } => Vec::new(),
+                        };
+                        let mut delivered = false;
+                        if session.is_none() {
+                            session = device::InputSession::start(&sdk, &serial).ok();
+                        }
+                        if let Some(open) = session.as_mut() {
+                            let mut ok = true;
+                            for line in &commands {
+                                if open.run(line).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            delivered = ok;
+                            if !ok {
+                                session = None;
+                            }
+                        }
+                        if !delivered {
+                            // Fallback to one-shot adb calls when the persistent shell is unavailable.
+                            let result = match &cmd {
+                                ControlCmd::Tap(x, y) => device::input_tap(&sdk, &serial, *x, *y),
+                                ControlCmd::Key(key) => device::input_key(&sdk, &serial, key),
+                                ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
+                                    device::input_swipe(&sdk, &serial, *x1, *y1, *x2, *y2, *ms)
+                                }
+                                ControlCmd::Type { text, enter } => {
+                                    device::input_text(&sdk, &serial, text).and_then(|_| {
+                                        if *enter {
+                                            device::input_key(&sdk, &serial, "enter")
+                                        } else {
+                                            Ok(())
+                                        }
+                                    })
+                                }
+                                ControlCmd::Rotate | ControlCmd::Screenshot { .. } => Ok(()),
+                            };
+                            if let Err(error) = result {
+                                notice = Some((format!("Input failed: {error}"), true));
+                            }
+                        }
+                        capture_now = true;
+                    }
+                }
+                if let Some((message, error)) = notice {
+                    let _ = tx.send(FrameMsg::Notice { message, error });
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
+                }
+                if capture_now {
+                    let (lock, cv) = &*nudge;
+                    {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = true;
+                    }
+                    cv.notify_one();
+                }
+            }
+        });
+    }
+
     s.control = Some(Control {
         avd: key.to_string(),
         display,
         serial,
         rx,
+        commands: cmd_tx,
         stop,
         frame: None,
         device_size: (0, 0),
+        screen_rect: (0.0, 0.0, 1.0, 1.0),
+        frame_aspect: initial_aspect,
+        target_height,
         error: None,
         text: TextEdit::default(),
     });
@@ -576,51 +806,11 @@ pub fn close_control(s: &mut State) {
     request_refresh(s);
 }
 
+/// Queue an input command for the control page's input worker (processed in order).
 pub fn control_command(s: &mut State, cmd: ControlCmd) {
-    let Some(control) = &s.control else { return };
-    let serial = control.serial.clone();
-    s.control_action
-        .request(cmd, move |cmd| -> Result<Option<String>, String> {
-            let sdk = Sdk::discover().ok_or_else(|| view::SDK_MISSING.to_string())?;
-            match cmd {
-                ControlCmd::Tap(x, y) => {
-                    device::input_tap(&sdk, &serial, x, y)?;
-                    Ok(None)
-                }
-                ControlCmd::Key(key) => {
-                    device::input_key(&sdk, &serial, &key)?;
-                    Ok(None)
-                }
-                ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
-                    device::input_swipe(&sdk, &serial, x1, y1, x2, y2, ms)?;
-                    Ok(None)
-                }
-                ControlCmd::Type { text, enter } => {
-                    device::input_text(&sdk, &serial, &text)?;
-                    if enter {
-                        std::thread::sleep(Duration::from_millis(150));
-                        device::input_key(&sdk, &serial, "enter")?;
-                    }
-                    Ok(None)
-                }
-                ControlCmd::Rotate => {
-                    let info = device::system_info(&sdk, &serial)?;
-                    let next = (info.rotation + 1) % 4;
-                    device::set_rotation(&sdk, &serial, next)?;
-                    let label = match next {
-                        0 => "portrait",
-                        1 => "landscape",
-                        2 => "upside down",
-                        _ => "reverse landscape",
-                    };
-                    Ok(Some(format!("Rotated to {label}")))
-                }
-                ControlCmd::Screenshot { path } => {
-                    let saved = device::screenshot(&sdk, &serial, &path)?;
-                    Ok(Some(format!("Screenshot saved to {}", saved.display())))
-                }
-            }
-        });
+    if let Some(control) = &s.control {
+        let _ = control.commands.send(cmd);
+    }
 }
 
 pub fn control_rotate(s: &mut State) {
@@ -1292,9 +1482,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.next_refresh = 0.0;
     }
 
-    // Live emulator preview frames.
+    // Live preview frames and input notices.
     let mut frame_received = false;
     let mut frame_error: Option<String> = None;
+    let mut notices: Vec<(String, bool)> = Vec::new();
     if let Some(control) = s.control.as_mut() {
         loop {
             match control.rx.try_recv() {
@@ -1303,6 +1494,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     height,
                     rgba,
                     device,
+                    screen_rect,
                 }) => {
                     match &control.frame {
                         Some(pixels) => {
@@ -1311,9 +1503,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         None => control.frame = Some(Pixels::from_rgba(width, height, rgba)),
                     }
                     control.device_size = device;
+                    control.screen_rect = screen_rect;
+                    control.frame_aspect = width as f32 / height.max(1) as f32;
                     control.error = None;
                     frame_received = true;
                 }
+                Ok(FrameMsg::Notice { message, error }) => notices.push((message, error)),
                 Ok(FrameMsg::Error(error)) => {
                     frame_error = Some(error);
                     break;
@@ -1332,18 +1527,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    if let Some(result) = s.control_action.take() {
-        match result {
-            Err(error) => {
-                toast(s, "Emulator command failed", Some(error), true);
-                changed = true;
-            }
-            Ok(Some(message)) => {
-                toast(s, message, None, false);
-                changed = true;
-            }
-            Ok(None) => {}
-        }
+    for (message, error) in notices {
+        toast(s, message, None, error);
+        changed = true;
     }
     if let Some(result) = s.pair_action.take() {
         match result {
@@ -1432,7 +1618,6 @@ fn setup(s: &mut State, waker: Waker) {
     s.images_loader.set_waker(waker.clone());
     s.packages_loader.set_waker(waker.clone());
     s.env_loader.set_waker(waker.clone());
-    s.control_action.set_waker(waker.clone());
     s.pair_action.set_waker(waker);
 }
 
@@ -1556,6 +1741,18 @@ pub fn demo_state() -> State {
             transport_id: Some("3".to_string()),
         },
     ];
+    let mdns = vec![
+        device::MdnsService {
+            name: "adb-RFCX90401MA-KICoT4".to_string(),
+            service: "_adb-tls-connect._tcp".to_string(),
+            address: "192.168.68.223:44433".to_string(),
+        },
+        device::MdnsService {
+            name: "adb-RFCW80JVHKP-6DhpAX".to_string(),
+            service: "_adb-tls-pairing._tcp".to_string(),
+            address: "192.168.68.215:37119".to_string(),
+        },
+    ];
     State {
         frozen: true,
         data: Some(Data {
@@ -1563,6 +1760,7 @@ pub fn demo_state() -> State {
             avds,
             running,
             adb,
+            mdns,
         }),
         ..State::default()
     }
@@ -1787,6 +1985,12 @@ fn scene_toast(s: &mut State) {
 /// A synthetic 270x600 "phone screen" used by the control demo scene and tests: a dark
 /// gradient with an accent header, list cards and a bottom navigation bar.
 pub fn demo_screen_pixels() -> Pixels {
+    let (w, h, rgba) = demo_screen_rgba();
+    Pixels::from_rgba(w, h, rgba)
+}
+
+/// Synthetic 270x600 phone screen pixels used by the control demo scene and tests.
+pub fn demo_screen_rgba() -> (u32, u32, Vec<u8>) {
     const W: usize = 270;
     const H: usize = 600;
     let mut rgba = vec![0u8; W * H * 4];
@@ -1874,24 +2078,68 @@ pub fn demo_screen_pixels() -> Pixels {
     fill_rect(&mut rgba, 178, 558, 12, 12, 6, (148, 163, 184));
     fill_rect(&mut rgba, 226, 558, 12, 12, 6, (148, 163, 184));
     fill_rect(&mut rgba, 119, 548, 32, 32, 16, (56, 189, 248));
-    Pixels::from_rgba(W as u32, H as u32, rgba)
+    (W as u32, H as u32, rgba)
 }
 
 fn scene_control(s: &mut State) {
     *s = demo_state();
+    let (w, h, rgba) = demo_screen_rgba();
+    let raw = device::RawFrame {
+        width: w,
+        height: h,
+        rgba,
+    };
+    let preview_h = 572u32;
+    let device_size = (1080u32, 2424u32);
+    // Prefer the real Pixel 10 skin from the local SDK; tests on machines without it fall back
+    // to the plain screen with the default bezel.
+    let skin_path = setup::default_sdk_root().join("skins/pixel_10");
+    let (frame, screen_rect, aspect) = match Skin::load(&skin_path, device_size) {
+        Ok(loaded) => match loaded.compose(&raw, preview_h) {
+            Ok(composed) => {
+                let pixels = Pixels::from_rgba(composed.width, composed.height, composed.rgba);
+                let aspect = composed.width as f32 / composed.height.max(1) as f32;
+                (Some(pixels), composed.screen_rect, aspect)
+            }
+            Err(_) => fallback_demo(&raw, preview_h),
+        },
+        Err(_) => fallback_demo(&raw, preview_h),
+    };
     let (tx, rx) = mpsc::channel::<FrameMsg>();
     std::mem::forget(tx);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
+    std::mem::forget(cmd_rx);
     s.control = Some(Control {
         avd: "Pixel_8_API_36".to_string(),
         display: "Pixel 8".to_string(),
         serial: "emulator-5554".to_string(),
         rx,
+        commands: cmd_tx,
         stop: Arc::new(AtomicBool::new(false)),
-        frame: Some(demo_screen_pixels()),
-        device_size: (1080, 2400),
+        frame,
+        device_size,
+        screen_rect,
+        frame_aspect: aspect,
+        target_height: Arc::new(AtomicU32::new(preview_h)),
         error: None,
         text: TextEdit::new(""),
     });
+}
+
+fn fallback_demo(
+    raw: &device::RawFrame,
+    preview_h: u32,
+) -> (Option<Pixels>, (f32, f32, f32, f32), f32) {
+    let target_w = ((raw.width as u64 * preview_h as u64 + raw.height as u64 / 2)
+        / raw.height as u64)
+        .max(1) as u32;
+    let scaled = device::downscale_rgba(raw, target_w);
+    let aspect = scaled.width as f32 / scaled.height.max(1) as f32;
+    (
+        Some(Pixels::from_rgba(scaled.width, scaled.height, scaled.rgba)),
+        (0.0, 0.0, 1.0, 1.0),
+        aspect,
+    )
 }
 
 pub fn demo_env() -> setup::EnvReport {
@@ -1988,18 +2236,36 @@ mod tests {
     }
 
     #[test]
-    fn pointer_positions_map_to_device_pixels() {
-        assert_eq!(map_pointer(0.0, 0.0, 243.0, 540.0, 1080, 2400), (0, 0));
+    fn pointer_positions_map_to_device_pixels_inside_the_screen_rect() {
+        let full = (0.0, 0.0, 1.0, 1.0);
         assert_eq!(
-            map_pointer(121.5, 270.0, 243.0, 540.0, 1080, 2400),
-            (540, 1200)
+            map_composed_pointer(0.5, 0.5, full, (1080, 2400)),
+            Some((540, 1200))
         );
         assert_eq!(
-            map_pointer(300.0, 600.0, 243.0, 540.0, 1080, 2400),
-            (1079, 2399)
+            map_composed_pointer(0.0, 0.0, full, (1080, 2400)),
+            Some((0, 0))
         );
-        assert_eq!(map_pointer(10.0, 10.0, 0.0, 540.0, 1080, 2400), (0, 0));
-        assert_eq!(map_pointer(-5.0, -5.0, 243.0, 540.0, 1080, 2400), (0, 0));
+        assert_eq!(
+            map_composed_pointer(1.0, 1.0, full, (1080, 2400)),
+            Some((1079, 2399))
+        );
+        // With a bezel the screen occupies only the inner rect; bezel clicks map to None.
+        let framed = (0.2, 0.2, 0.6, 0.6);
+        assert_eq!(
+            map_composed_pointer(0.5, 0.5, framed, (100, 200)),
+            Some((50, 100))
+        );
+        assert_eq!(
+            map_composed_pointer(0.2, 0.2, framed, (100, 200)),
+            Some((0, 0))
+        );
+        assert_eq!(
+            map_composed_pointer(0.8, 0.8, framed, (100, 200)),
+            Some((99, 199))
+        );
+        assert_eq!(map_composed_pointer(0.05, 0.5, framed, (100, 200)), None);
+        assert_eq!(map_composed_pointer(0.5, 0.9, framed, (100, 200)), None);
     }
 
     #[test]
