@@ -200,6 +200,12 @@ fn version_key(name: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Default AVD directory (`$ANDROID_AVD_HOME`, else `$ANDROID_USER_HOME/avd` or
+/// `~/.android/avd`).
+pub fn default_avd_home() -> PathBuf {
+    auto_avd_home()
+}
+
 fn auto_avd_home() -> PathBuf {
     if let Some(dir) = env::var_os("ANDROID_AVD_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);

@@ -535,12 +535,21 @@ Available Packages:
         let packages = parse_sdkmanager_list(LIST);
         let images = available_system_images(&packages);
         assert!(images.iter().all(|p| p.path.ends_with(host_abi())));
-        assert_eq!(images.len(), 2);
-        // Newest API sorts first.
-        assert_eq!(
-            images[0].path,
-            "system-images;android-37.0;google_apis;x86_64"
-        );
+        if host_abi() == "x86_64" {
+            assert_eq!(images.len(), 2);
+            // Newest API sorts first.
+            assert_eq!(
+                images[0].path,
+                "system-images;android-37.0;google_apis;x86_64"
+            );
+        } else {
+            // The fixture has one arm64-v8a image.
+            assert_eq!(images.len(), 1);
+            assert_eq!(
+                images[0].path,
+                "system-images;android-36;google_apis;arm64-v8a"
+            );
+        }
     }
 
     #[test]

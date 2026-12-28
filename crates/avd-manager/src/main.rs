@@ -572,15 +572,20 @@ fn fallback_compose(raw: &device::RawFrame, target_height: u32) -> Result<Compos
 }
 
 pub fn open_control(s: &mut State, key: &str) {
-    let Some(sdk) = Sdk::discover() else {
-        toast(
-            s,
-            "Android SDK not found",
-            Some(view::SDK_MISSING.to_string()),
-            true,
-        );
-        return;
-    };
+    // Physical phones work with just adb; keep the control page reachable even when the SDK
+    // tools are not installed in the usual place (the UI only offers Control when a device is
+    // listed, and a missing SDK shows the setup checklist instead).
+    let sdk = Sdk::discover().unwrap_or_else(|| {
+        let root = setup::default_sdk_root();
+        Sdk {
+            emulator: avd_core::sdk::emulator_path(&root),
+            adb: avd_core::sdk::which("adb"),
+            avdmanager: None,
+            sdkmanager: None,
+            avd_home: avd_core::sdk::default_avd_home(),
+            root,
+        }
+    });
     let Some(data) = s.data.as_ref() else { return };
     let (serial, display) = if let Some(running) = data.running.iter().find(|r| r.avd == key) {
         let display = data
