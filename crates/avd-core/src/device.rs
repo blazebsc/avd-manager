@@ -188,7 +188,45 @@ pub fn parse_wm_size(output: &str) -> Option<(u32, u32)> {
     physical
 }
 
+/// Current display size from `dumpsys window displays` (`cur=WxH`), which follows rotation.
+pub fn parse_current_display_size(dump: &str) -> Option<(u32, u32)> {
+    for token in dump.split_whitespace() {
+        if let Some(value) = token.strip_prefix("cur=")
+            && let Some((w, h)) = value.split_once('x')
+            && let (Ok(w), Ok(h)) = (w.parse(), h.parse())
+        {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+/// Rotation index (0-3) from `ROTATION_0/90/180/270` in `dumpsys window displays`.
+pub fn parse_rotation_index(dump: &str) -> Option<u32> {
+    for token in dump.split_whitespace() {
+        let value = token
+            .split(['=', ',', '}'])
+            .find(|part| part.starts_with("ROTATION_"));
+        if let Some(value) = value {
+            return match value {
+                "ROTATION_0" => Some(0),
+                "ROTATION_90" => Some(1),
+                "ROTATION_180" => Some(2),
+                "ROTATION_270" => Some(3),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Current display size in pixels (follows rotation when available, falling back to `wm size`).
 pub fn screen_size(sdk: &Sdk, serial: &str) -> Result<(u32, u32), String> {
+    if let Ok(dump) = adb_shell(sdk, serial, &["dumpsys", "window", "displays"])
+        && let Some(size) = parse_current_display_size(&dump)
+    {
+        return Ok(size);
+    }
     let output = adb_shell(sdk, serial, &["wm", "size"])?;
     parse_wm_size(&output).ok_or_else(|| format!("could not parse wm size output: {output:?}"))
 }
@@ -479,7 +517,37 @@ pub fn keycode_for(name: &str) -> String {
     mapped.to_string()
 }
 
+fn chord_token(part: &str) -> String {
+    match part.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => "113".to_string(),
+        "shift" => "59".to_string(),
+        "alt" => "57".to_string(),
+        "meta" | "super" | "win" | "cmd" => "117".to_string(),
+        other => keycode_for(other),
+    }
+}
+
+/// Key combination such as `ctrl+a`, `shift+tab` or `alt+back`: the keycodes for
+/// `input keycombination` (API 31+), or `None` for a single key.
+pub fn key_chord(key: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = key
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(parts.iter().map(|p| chord_token(p)).collect())
+}
+
+/// Press one key, or a `+`-joined chord such as `ctrl+a` via `input keycombination`.
 pub fn input_key(sdk: &Sdk, serial: &str, key: &str) -> Result<(), String> {
+    if let Some(codes) = key_chord(key) {
+        let mut args: Vec<&str> = vec!["input", "keycombination"];
+        args.extend(codes.iter().map(String::as_str));
+        return adb_shell(sdk, serial, &args).map(|_| ());
+    }
     let code = keycode_for(key);
     adb_shell(sdk, serial, &["input", "keyevent", &code]).map(|_| ())
 }
@@ -1165,6 +1233,648 @@ pub fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> String {
     }
 }
 
+// ---------------------------------------------------------------- more input gestures
+
+pub fn input_double_tap(sdk: &Sdk, serial: &str, x: i32, y: i32) -> Result<(), String> {
+    input_tap(sdk, serial, x, y)?;
+    std::thread::sleep(Duration::from_millis(90));
+    input_tap(sdk, serial, x, y)
+}
+
+/// Press at the start point, hold, drag through interpolated `motionevent` moves and release.
+/// Falls back to a long swipe on images without `input motionevent`.
+#[allow(clippy::too_many_arguments)]
+pub fn input_drag(
+    sdk: &Sdk,
+    serial: &str,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    hold_ms: u64,
+    duration_ms: u64,
+) -> Result<(), String> {
+    if adb_shell_line(sdk, serial, &format!("input motionevent DOWN {x1} {y1}")).is_err() {
+        return input_swipe(sdk, serial, x1, y1, x2, y2, duration_ms.max(500));
+    }
+    std::thread::sleep(Duration::from_millis(hold_ms.clamp(80, 3000)));
+    let steps = 12u64;
+    let duration_ms = duration_ms.clamp(120, 5000);
+    let mut moved = Ok(());
+    for step in 1..=steps {
+        let t = step as f32 / steps as f32;
+        let x = (x1 as f32 + (x2 - x1) as f32 * t).round() as i32;
+        let y = (y1 as f32 + (y2 - y1) as f32 * t).round() as i32;
+        if let Err(error) = adb_shell(
+            sdk,
+            serial,
+            &[
+                "input",
+                "motionevent",
+                "MOVE",
+                &x.to_string(),
+                &y.to_string(),
+            ],
+        ) {
+            moved = Err(error);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis((duration_ms / steps).max(8)));
+    }
+    let released = adb_shell(
+        sdk,
+        serial,
+        &[
+            "input",
+            "motionevent",
+            "UP",
+            &x2.to_string(),
+            &y2.to_string(),
+        ],
+    )
+    .map(|_| ());
+    moved?;
+    released
+}
+
+// ---------------------------------------------------------------- device info and settings
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SystemInfo {
+    pub model: String,
+    pub manufacturer: String,
+    pub android_version: String,
+    pub sdk_int: u32,
+    pub abi: String,
+    pub fingerprint: String,
+    pub width: u32,
+    pub height: u32,
+    pub density_dpi: u32,
+    pub rotation: u32,
+    pub battery_level: Option<u32>,
+    pub battery_status: Option<u32>,
+}
+
+fn parse_prefixed_u32(output: &str, prefix: &str) -> Option<u32> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix(prefix) {
+            let digits: String = rest
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(value) = digits.parse() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `wm density` (an `Override density` wins over `Physical density`).
+pub fn parse_wm_density(output: &str) -> Option<u32> {
+    parse_prefixed_u32(output, "Override density:")
+        .or_else(|| parse_prefixed_u32(output, "Physical density:"))
+}
+
+/// Parse `SurfaceOrientation: N` from `dumpsys input`.
+pub fn parse_surface_orientation(dump: &str) -> Option<u32> {
+    for line in dump.lines() {
+        if let Some(pos) = line.find("SurfaceOrientation:") {
+            let rest = line[pos + "SurfaceOrientation:".len()..].trim();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(value) = digits.parse() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `level:` and `status:` from `dumpsys battery`.
+pub fn parse_battery(dump: &str) -> (Option<u32>, Option<u32>) {
+    (
+        parse_prefixed_u32(dump, "level:"),
+        parse_prefixed_u32(dump, "status:"),
+    )
+}
+
+pub fn system_info(sdk: &Sdk, serial: &str) -> Result<SystemInfo, String> {
+    let props = adb_shell_line(
+        sdk,
+        serial,
+        "getprop ro.product.model; getprop ro.product.manufacturer; getprop ro.build.version.release; \
+         getprop ro.build.version.sdk; getprop ro.product.cpu.abi; getprop ro.build.fingerprint",
+    )?;
+    let lines: Vec<&str> = props.lines().map(str::trim).collect();
+    let get = |index: usize| lines.get(index).copied().unwrap_or("").to_string();
+    let display_dump =
+        adb_shell(sdk, serial, &["dumpsys", "window", "displays"]).unwrap_or_default();
+    let (width, height) = parse_current_display_size(&display_dump)
+        .or_else(|| screen_size(sdk, serial).ok())
+        .unwrap_or((0, 0));
+    let density_dpi = adb_shell(sdk, serial, &["wm", "density"])
+        .ok()
+        .and_then(|out| parse_wm_density(&out))
+        .unwrap_or(0);
+    let rotation = parse_rotation_index(&display_dump)
+        .or_else(|| {
+            adb_shell_line(sdk, serial, "dumpsys input | grep -m1 SurfaceOrientation")
+                .ok()
+                .and_then(|out| parse_surface_orientation(&out))
+        })
+        .unwrap_or(0);
+    let (battery_level, battery_status) = adb_shell(sdk, serial, &["dumpsys", "battery"])
+        .map(|out| parse_battery(&out))
+        .unwrap_or((None, None));
+    Ok(SystemInfo {
+        model: get(0),
+        manufacturer: get(1),
+        android_version: get(2),
+        sdk_int: get(3).parse().unwrap_or(0),
+        abi: get(4),
+        fingerprint: get(5),
+        width,
+        height,
+        density_dpi,
+        rotation,
+        battery_level,
+        battery_status,
+    })
+}
+
+/// Freeze auto-rotation and set the display rotation (0, 1, 2 or 3).
+pub fn set_rotation(sdk: &Sdk, serial: &str, rotation: u32) -> Result<(), String> {
+    if rotation > 3 {
+        return Err("rotation must be 0 (portrait), 1, 2 or 3".into());
+    }
+    adb_shell_line(
+        sdk,
+        serial,
+        &format!(
+            "settings put system accelerometer_rotation 0; settings put system user_rotation {rotation}"
+        ),
+    )?;
+    // Give the window manager a moment to finish the rotation animation.
+    std::thread::sleep(Duration::from_millis(450));
+    Ok(())
+}
+
+pub fn set_night_mode(sdk: &Sdk, serial: &str, mode: &str) -> Result<(), String> {
+    if !matches!(mode, "yes" | "no" | "auto") {
+        return Err("night mode must be \"yes\", \"no\" or \"auto\"".into());
+    }
+    adb_shell(sdk, serial, &["cmd", "uimode", "night", mode]).map(|_| ())
+}
+
+pub fn set_font_scale(sdk: &Sdk, serial: &str, scale: f32) -> Result<(), String> {
+    if !(0.5..=3.0).contains(&scale) {
+        return Err("font scale must be between 0.5 and 3.0".into());
+    }
+    adb_shell(
+        sdk,
+        serial,
+        &[
+            "settings",
+            "put",
+            "system",
+            "font_scale",
+            &format!("{scale}"),
+        ],
+    )
+    .map(|_| ())
+}
+
+pub fn set_animations(sdk: &Sdk, serial: &str, enabled: bool) -> Result<(), String> {
+    let value = if enabled { "1.0" } else { "0.0" };
+    adb_shell_line(
+        sdk,
+        serial,
+        &format!(
+            "settings put global window_animation_scale {value}; \
+             settings put global transition_animation_scale {value}; \
+             settings put global animator_duration_scale {value}"
+        ),
+    )
+    .map(|_| ())
+}
+
+/// Wake the screen, optionally dismissing the keyguard and swiping it away.
+pub fn wake_device(sdk: &Sdk, serial: &str, unlock: bool) -> Result<(), String> {
+    input_key(sdk, serial, "wakeup")?;
+    if unlock {
+        let _ = adb_shell(sdk, serial, &["wm", "dismiss-keyguard"]);
+        std::thread::sleep(Duration::from_millis(250));
+        if let Ok((width, height)) = screen_size(sdk, serial)
+            && width > 0
+            && height > 0
+        {
+            let cx = (width / 2) as i32;
+            let _ = input_swipe(
+                sdk,
+                serial,
+                cx,
+                (height * 85 / 100) as i32,
+                cx,
+                (height * 22 / 100) as i32,
+                250,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    Ok(())
+}
+
+pub fn sleep_device(sdk: &Sdk, serial: &str) -> Result<(), String> {
+    input_key(sdk, serial, "sleep")
+}
+
+/// Set the emulator's GPS fix (uses the emulator console).
+pub fn set_location(sdk: &Sdk, serial: &str, lat: f64, lon: f64) -> Result<String, String> {
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+    {
+        return Err("latitude must be -90..90 and longitude -180..180".into());
+    }
+    emu_command(
+        sdk,
+        serial,
+        &[
+            "geo".to_string(),
+            "fix".to_string(),
+            format!("{lon:.6}"),
+            format!("{lat:.6}"),
+        ],
+    )
+}
+
+/// Run an emulator console command through `adb emu <args...>`.
+pub fn emu_command(sdk: &Sdk, serial: &str, args: &[String]) -> Result<String, String> {
+    if args.is_empty() {
+        return Err("emulator console command is empty".into());
+    }
+    if args.iter().any(|a| a.contains('\n') || a.contains('\r')) {
+        return Err("emulator console command may not contain newlines".into());
+    }
+    let mut full: Vec<String> = vec!["-s".into(), serial.into(), "emu".into()];
+    full.extend(args.iter().cloned());
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    let output = sdk.run(sdk.adb()?, &refs)?;
+    if output.trim_start().to_ascii_lowercase().starts_with("ko") {
+        return Err(output);
+    }
+    Ok(output)
+}
+
+// ---------------------------------------------------------------- apps in detail
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AppStateInfo {
+    pub package: String,
+    pub pid: Option<String>,
+    pub running: bool,
+    pub foreground: bool,
+    pub version_name: String,
+    pub version_code: String,
+}
+
+/// Parse `versionName=` and `versionCode=` from `dumpsys package <pkg>`.
+pub fn parse_package_info(dump: &str) -> Option<(String, String)> {
+    let mut version_name = None;
+    let mut version_code = None;
+    for line in dump.lines() {
+        let line = line.trim();
+        if version_name.is_none()
+            && let Some(pos) = line.find("versionName=")
+        {
+            let rest = &line[pos + "versionName=".len()..];
+            let value = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"');
+            if !value.is_empty() {
+                version_name = Some(value.to_string());
+            }
+        }
+        if version_code.is_none()
+            && let Some(pos) = line.find("versionCode=")
+        {
+            let rest = &line[pos + "versionCode=".len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                version_code = Some(digits);
+            }
+        }
+    }
+    Some((version_name?, version_code.unwrap_or_default()))
+}
+
+pub fn app_state(sdk: &Sdk, serial: &str, package: &str) -> Result<AppStateInfo, String> {
+    let dump = adb_shell(sdk, serial, &["dumpsys", "package", package])?;
+    let (version_name, version_code) = parse_package_info(&dump)
+        .ok_or_else(|| format!("package \"{package}\" is not installed on {serial}"))?;
+    let pid = pids_of(sdk, serial, package);
+    let foreground =
+        foreground_component(sdk, serial).is_some_and(|c| c.starts_with(&format!("{package}/")));
+    Ok(AppStateInfo {
+        package: package.to_string(),
+        running: pid.is_some(),
+        pid,
+        foreground,
+        version_name,
+        version_code,
+    })
+}
+
+pub fn clear_app_data(sdk: &Sdk, serial: &str, package: &str) -> Result<String, String> {
+    let output = adb_shell(sdk, serial, &["pm", "clear", package])?;
+    if output.contains("Success") {
+        Ok(format!("Cleared data for {package}"))
+    } else {
+        Err(format!("pm clear did not succeed: {output}"))
+    }
+}
+
+pub fn open_url(
+    sdk: &Sdk,
+    serial: &str,
+    url: &str,
+    package: Option<&str>,
+) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() || url.contains('\n') || url.contains('\r') {
+        return Err("url is empty or contains a newline".into());
+    }
+    let escaped = url.replace('\'', "'\\''");
+    let mut command = format!("am start -a android.intent.action.VIEW -d '{escaped}'");
+    if let Some(package) = package.map(str::trim).filter(|p| !p.is_empty()) {
+        if !package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+        {
+            return Err(format!("invalid package name \"{package}\""));
+        }
+        command.push_str(&format!(" -p {package}"));
+    }
+    let output = adb_shell_line(sdk, serial, &command)?;
+    if output.contains("Error:") || output.contains("Exception") {
+        return Err(output);
+    }
+    Ok(output)
+}
+
+pub fn set_app_permission(
+    sdk: &Sdk,
+    serial: &str,
+    package: &str,
+    permission: &str,
+    grant: bool,
+) -> Result<(), String> {
+    let valid = |v: &str| {
+        !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+    };
+    if !valid(package) || !valid(permission) {
+        return Err("package and permission must be Android identifiers".into());
+    }
+    let output = adb_shell(
+        sdk,
+        serial,
+        &[
+            "pm",
+            if grant { "grant" } else { "revoke" },
+            package,
+            permission,
+        ],
+    )?;
+    if output.contains("Error") || output.contains("Exception") || output.contains("Failure") {
+        return Err(output);
+    }
+    Ok(())
+}
+
+/// Record the screen with `adb shell screenrecord` (blocking for `seconds`), pull the MP4 to
+/// `local_path` and remove the temporary file on the device.
+pub fn record_screen(
+    sdk: &Sdk,
+    serial: &str,
+    seconds: u32,
+    local_path: &Path,
+) -> Result<PathBuf, String> {
+    let seconds = seconds.clamp(1, 180);
+    let remote = "/sdcard/avd_manager_record.mp4";
+    let _ = adb_shell(sdk, serial, &["rm", "-f", remote]);
+    if let Some(parent) = local_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let limit = seconds.to_string();
+    let recorded = sdk.run(
+        sdk.adb()?,
+        &[
+            "-s",
+            serial,
+            "shell",
+            "screenrecord",
+            "--time-limit",
+            &limit,
+            "--bit-rate",
+            "4000000",
+            remote,
+        ],
+    );
+    let record_error = recorded.err();
+    let local_text = local_path.to_string_lossy().into_owned();
+    let pulled = sdk.run(sdk.adb()?, &["-s", serial, "pull", remote, &local_text]);
+    let _ = adb_shell(sdk, serial, &["rm", "-f", remote]);
+    pulled?;
+    if let Some(error) = record_error
+        && !local_path.is_file()
+    {
+        return Err(error);
+    }
+    if !local_path.is_file() {
+        return Err(format!(
+            "screenrecord did not produce {}",
+            local_path.display()
+        ));
+    }
+    let absolute = std::fs::canonicalize(local_path).unwrap_or_else(|_| local_path.to_path_buf());
+    Ok(absolute)
+}
+
+/// Pull the crash / ANR blocks out of a logcat dump.
+pub fn extract_crashes(logcat_text: &str) -> Vec<String> {
+    let lines: Vec<&str> = logcat_text.lines().collect();
+    let markers = [
+        "FATAL EXCEPTION",
+        "ANR in ",
+        "Fatal signal",
+        "has died",
+        "Force finishing activity",
+    ];
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if markers.iter().any(|marker| lines[index].contains(marker)) {
+            let mut end = (index + 35).min(lines.len());
+            for (offset, line) in lines.iter().enumerate().take(end).skip(index + 1) {
+                if markers.iter().any(|marker| line.contains(marker)) {
+                    end = offset;
+                    break;
+                }
+            }
+            blocks.push(lines[index..end].join("\n"));
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    blocks
+}
+
+// ---------------------------------------------------------------- raw screenshots (GUI preview)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Opaque straight RGBA8, `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Parse the output of `adb exec-out screencap` (raw pixels).
+///
+/// Layout: little-endian u32 width, height, pixel format, optionally u32 dataspace (a 16-byte
+/// header on newer Android, 12 on older), then pixels. Supports RGBA_8888 (1), RGBX_8888 (2),
+/// RGB_888 (3) and BGRA_8888 (5).
+pub fn parse_raw_screencap(bytes: &[u8]) -> Result<RawFrame, String> {
+    if bytes.len() < 12 {
+        return Err("raw screenshot is shorter than its header".into());
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let format = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!(
+            "raw screenshot has unreasonable size {width}x{height}"
+        ));
+    }
+    let pixels = width as usize * height as usize;
+    let (header, bpp) = if bytes.len() == 12 + pixels * 4 {
+        (12usize, 4usize)
+    } else if bytes.len() == 16 + pixels * 4 {
+        (16usize, 4usize)
+    } else if bytes.len() == 12 + pixels * 3 {
+        (12usize, 3usize)
+    } else if bytes.len() == 16 + pixels * 3 {
+        (16usize, 3usize)
+    } else {
+        return Err(format!(
+            "unexpected raw screenshot length {} for {width}x{height} (format {format})",
+            bytes.len()
+        ));
+    };
+    let data = &bytes[header..];
+    let mut rgba = vec![0u8; pixels * 4];
+    match (format, bpp) {
+        (1, 4) => {
+            for (i, px) in data.as_chunks::<4>().0.iter().enumerate() {
+                rgba[i * 4..i * 4 + 3].copy_from_slice(&px[..3]);
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        (2, 4) => {
+            for (i, px) in data.as_chunks::<4>().0.iter().enumerate() {
+                rgba[i * 4..i * 4 + 3].copy_from_slice(&px[..3]);
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        (5, 4) => {
+            for (i, px) in data.as_chunks::<4>().0.iter().enumerate() {
+                rgba[i * 4] = px[2];
+                rgba[i * 4 + 1] = px[1];
+                rgba[i * 4 + 2] = px[0];
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        (3, 3) => {
+            for (i, px) in data.as_chunks::<3>().0.iter().enumerate() {
+                rgba[i * 4..i * 4 + 3].copy_from_slice(px);
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        (format, _) => return Err(format!("unsupported raw screenshot pixel format {format}")),
+    }
+    Ok(RawFrame {
+        width,
+        height,
+        rgba,
+    })
+}
+
+/// Grab a raw screenshot (opaque RGBA8) from the device.
+pub fn screenshot_raw(sdk: &Sdk, serial: &str) -> Result<RawFrame, String> {
+    let bytes = adb_exec_out(sdk, serial, &["screencap"])?;
+    parse_raw_screencap(&bytes)
+}
+
+/// Area-average downscale to `target_w` pixels wide, preserving the aspect ratio.
+pub fn downscale_rgba(frame: &RawFrame, target_w: u32) -> RawFrame {
+    let (w, h) = (frame.width, frame.height);
+    if w == 0 || h == 0 || frame.rgba.len() < w as usize * h as usize * 4 {
+        return frame.clone();
+    }
+    let target_w = target_w.max(1).min(w);
+    if target_w == w {
+        return frame.clone();
+    }
+    let target_h = ((h as u64 * target_w as u64 + w as u64 / 2) / w as u64).max(1) as u32;
+    let mut out = vec![0u8; target_w as usize * target_h as usize * 4];
+    for ty in 0..target_h {
+        let y0 = (ty as u64 * h as u64 / target_h as u64) as usize;
+        let y1 = (((ty as u64 + 1) * h as u64)
+            .div_ceil(target_h as u64)
+            .max(y0 as u64 + 1) as usize)
+            .min(h as usize);
+        for tx in 0..target_w {
+            let x0 = (tx as u64 * w as u64 / target_w as u64) as usize;
+            let x1 = (((tx as u64 + 1) * w as u64)
+                .div_ceil(target_w as u64)
+                .max(x0 as u64 + 1) as usize)
+                .min(w as usize);
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                let row = y * w as usize;
+                for x in x0..x1 {
+                    let i = (row + x) * 4;
+                    r += frame.rgba[i] as u32;
+                    g += frame.rgba[i + 1] as u32;
+                    b += frame.rgba[i + 2] as u32;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let o = (ty as usize * target_w as usize + tx as usize) * 4;
+            out[o] = (r / n) as u8;
+            out[o + 1] = (g / n) as u8;
+            out[o + 2] = (b / n) as u8;
+            out[o + 3] = 255;
+        }
+    }
+    RawFrame {
+        width: target_w,
+        height: target_h,
+        rgba: out,
+    }
+}
+
 // ---------------------------------------------------------------- uiautomator file cleanup
 
 pub fn dump_xml_path() -> &'static str {
@@ -1373,5 +2083,170 @@ mod tests {
         let nodes = parse_ui_xml(xml);
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].text, "A <b> \nline2");
+    }
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    fn raw_header(w: u32, h: u32, format: u32, header_len: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        bytes.extend_from_slice(&format.to_le_bytes());
+        if header_len == 16 {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn parses_raw_screencap_formats() {
+        // 2x1 RGBA_8888 with a 12-byte header.
+        let mut bytes = raw_header(2, 1, 1, 12);
+        bytes.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+        let frame = parse_raw_screencap(&bytes).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(frame.rgba, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // Same pixels with a 16-byte header (newer Android adds dataspace).
+        let mut bytes16 = raw_header(2, 1, 1, 16);
+        bytes16.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(parse_raw_screencap(&bytes16).unwrap().rgba, frame.rgba);
+
+        // BGRA_8888 (format 5) swaps red and blue.
+        let mut bgra = raw_header(1, 1, 5, 16);
+        bgra.extend_from_slice(&[1, 2, 3, 0]);
+        let frame = parse_raw_screencap(&bgra).unwrap();
+        assert_eq!(frame.rgba, vec![3, 2, 1, 255]);
+
+        // RGBX_8888 (format 2) ignores the fourth byte.
+        let mut rgbx = raw_header(1, 1, 2, 12);
+        rgbx.extend_from_slice(&[9, 8, 7, 0]);
+        assert_eq!(parse_raw_screencap(&rgbx).unwrap().rgba, vec![9, 8, 7, 255]);
+
+        // RGB_888 (format 3) expands to opaque RGBA.
+        let mut rgb = raw_header(1, 1, 3, 12);
+        rgb.extend_from_slice(&[4, 5, 6]);
+        assert_eq!(parse_raw_screencap(&rgb).unwrap().rgba, vec![4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn rejects_bad_raw_screencaps() {
+        assert!(parse_raw_screencap(&[0u8; 4]).is_err());
+        let mut truncated = raw_header(10, 10, 1, 12);
+        truncated.extend_from_slice(&[0u8; 16]);
+        assert!(
+            parse_raw_screencap(&truncated)
+                .unwrap_err()
+                .contains("unexpected raw screenshot length")
+        );
+        let mut bad_format = raw_header(1, 1, 99, 12);
+        bad_format.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(
+            parse_raw_screencap(&bad_format)
+                .unwrap_err()
+                .contains("unsupported")
+        );
+        let zero = raw_header(0, 10, 1, 12);
+        assert!(parse_raw_screencap(&zero).is_err());
+    }
+
+    #[test]
+    fn downscales_with_area_average() {
+        // 4x2 image, red channel 0..=7; downscale to 2 wide -> 2x1, averaging pairs of rows/cols.
+        let mut rgba = Vec::new();
+        for i in 0..8u8 {
+            rgba.extend_from_slice(&[i * 10, 100, 200, 255]);
+        }
+        let frame = RawFrame {
+            width: 4,
+            height: 2,
+            rgba,
+        };
+        let small = downscale_rgba(&frame, 2);
+        assert_eq!((small.width, small.height), (2, 1));
+        // Left output pixel covers source columns 0,1 in both rows: values 0,10,40,50 -> avg 25.
+        assert_eq!(small.rgba[0], 25);
+        // Right output pixel covers columns 2,3: 20,30,60,70 -> avg 45.
+        assert_eq!(small.rgba[4], 45);
+        assert_eq!(small.rgba[3], 255);
+        // A target at or above the source width is a no-op.
+        assert_eq!(downscale_rgba(&frame, 10), frame);
+    }
+
+    #[test]
+    fn parses_device_settings_outputs() {
+        assert_eq!(parse_wm_density("Physical density: 420\n"), Some(420));
+        assert_eq!(
+            parse_wm_density("Physical density: 420\nOverride density: 320\n"),
+            Some(320)
+        );
+        assert_eq!(parse_wm_density("garbage"), None);
+        assert_eq!(
+            parse_surface_orientation("  SurfaceOrientation: 1;\n  something else"),
+            Some(1)
+        );
+        assert_eq!(parse_surface_orientation("no orientation here"), None);
+        let battery = "Current Battery Service state:\n  level: 87\n  status: 2\n  powered: true\n";
+        assert_eq!(parse_battery(battery), (Some(87), Some(2)));
+    }
+
+    #[test]
+    fn parses_current_display_size_and_rotation() {
+        let dump = "  Display: mDisplayId=0 rootTaskId=1\n    init=1080x2400 420dpi cur=2400x1080 app=2400x1080 rng=1080x1080-2400x2400\n    mDisplayRotation=ROTATION_90 mWindowingMode=fullscreen";
+        assert_eq!(parse_current_display_size(dump), Some((2400, 1080)));
+        assert_eq!(parse_rotation_index(dump), Some(1));
+        assert_eq!(parse_current_display_size("no size here"), None);
+        assert_eq!(parse_rotation_index("ROTATION_270"), Some(3));
+        assert_eq!(parse_rotation_index("ROTATION_0"), Some(0));
+    }
+
+    #[test]
+    fn parses_package_version_info() {
+        let dump = "Packages:\n  Package [com.example.app] (abc):\n    versionCode=42 minSdk=24 targetSdk=35\n    versionName=1.2.3\n";
+        assert_eq!(
+            parse_package_info(dump),
+            Some(("1.2.3".into(), "42".into()))
+        );
+        assert_eq!(parse_package_info("Unable to find package: foo"), None);
+    }
+
+    #[test]
+    fn extracts_crash_and_anr_blocks() {
+        let log = "\
+10-01 10:00:00.000  1000  1000 I ActivityTaskManager: Displayed com.foo/.Main
+10-01 10:00:05.000  1234  1234 E AndroidRuntime: FATAL EXCEPTION: main
+10-01 10:00:05.000  1234  1234 E AndroidRuntime: Process: com.foo, PID: 1234
+10-01 10:00:05.000  1234  1234 E AndroidRuntime: java.lang.NullPointerException: boom
+10-01 10:00:05.000  1234  1234 E AndroidRuntime: \tat com.foo.Main.onCreate(Main.kt:12)
+10-01 10:00:06.000  1000  1000 I WindowManager: next unrelated line
+10-01 10:00:10.000  1000  1000 E ActivityManager: ANR in com.foo (com.foo/.Main)
+10-01 10:00:10.000  1000  1000 E ActivityManager: Reason: Input dispatching timed out
+";
+        let blocks = extract_crashes(log);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].contains("FATAL EXCEPTION"));
+        assert!(blocks[0].contains("NullPointerException"));
+        assert!(blocks[1].contains("ANR in com.foo"));
+        assert!(extract_crashes("nothing to see here").is_empty());
+    }
+
+    #[test]
+    fn key_chords_map_modifiers_and_keys() {
+        assert_eq!(key_chord("back"), None);
+        assert_eq!(
+            key_chord("ctrl+a"),
+            Some(vec!["113".to_string(), "29".to_string()])
+        );
+        assert_eq!(
+            key_chord("shift+tab"),
+            Some(vec!["59".to_string(), "61".to_string()])
+        );
+        assert_eq!(
+            key_chord("ctrl+shift+z"),
+            Some(vec!["113".to_string(), "59".to_string(), "54".to_string()])
+        );
     }
 }

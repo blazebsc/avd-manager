@@ -9,13 +9,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
-use rune::{App, AppSpec, Latest, TextEdit, Tx, Waker};
+use rune::{App, AppSpec, Latest, Pixels, TextEdit, Tx, Waker};
 
 use avd_core::avd::{self, CreateAvd, LaunchOptions};
 use avd_core::device;
 use avd_core::packages;
 use avd_core::sdk::Sdk;
+use avd_core::setup;
 
 pub const REFRESH_SECS: f64 = 2.0;
 
@@ -205,6 +207,58 @@ pub struct ToastMsg {
     pub error: bool,
 }
 
+pub enum FrameMsg {
+    Frame {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        device: (u32, u32),
+    },
+    Error(String),
+}
+
+pub enum ControlCmd {
+    Tap(i32, i32),
+    Key(String),
+    Swipe {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        ms: u64,
+    },
+    Type {
+        text: String,
+        enter: bool,
+    },
+}
+
+/// Live screen preview and controls for one running emulator.
+pub struct Control {
+    pub avd: String,
+    pub display: String,
+    pub serial: String,
+    pub rx: Receiver<FrameMsg>,
+    pub stop: Arc<AtomicBool>,
+    pub frame: Option<Pixels>,
+    pub device_size: (u32, u32),
+    pub error: Option<String>,
+    pub text: TextEdit,
+}
+
+pub enum SetupMsg {
+    Line(String),
+    Done(Result<Box<setup::QuickSetupResult>, String>),
+}
+
+pub struct SetupJob {
+    pub rx: Receiver<SetupMsg>,
+    pub cancel: Arc<AtomicBool>,
+    pub status: String,
+    pub progress: Option<f32>,
+    pub cancelling: bool,
+}
+
 pub struct State {
     /// When true, `poll` does not refresh from the live SDK (demo scenes and tests).
     pub frozen: bool,
@@ -212,6 +266,14 @@ pub struct State {
     pub refresh: Latest<Data>,
     pub next_refresh: f64,
     pub waker: Option<Waker>,
+
+    pub env: Option<setup::EnvReport>,
+    pub env_loader: Latest<setup::EnvReport>,
+
+    pub control: Option<Control>,
+    pub control_action: Latest<Result<(), String>>,
+
+    pub setup_job: Option<SetupJob>,
 
     pub action: Latest<ActionDone>,
 
@@ -246,6 +308,11 @@ impl Default for State {
             refresh: Latest::default(),
             next_refresh: 0.0,
             waker: None,
+            env: None,
+            env_loader: Latest::default(),
+            control: None,
+            control_action: Latest::default(),
+            setup_job: None,
             action: Latest::default(),
             form: None,
             form_devices: Vec::new(),
@@ -348,6 +415,251 @@ fn request_action(s: &mut State, request: ActionRequest) {
 
 pub fn request_refresh(s: &mut State) {
     s.refresh.request((), |_| load_data());
+    s.env_loader.request((), |_| setup::environment_report());
+}
+
+// ---------------------------------------------------------------- live emulator control
+
+/// Map pointer coordinates inside the preview image (local points + element size) to device
+/// pixels on the emulator screen.
+pub fn map_pointer(x: f32, y: f32, w: f32, h: f32, dw: u32, dh: u32) -> (i32, i32) {
+    if w <= 0.0 || h <= 0.0 || dw == 0 || dh == 0 {
+        return (0, 0);
+    }
+    let px = ((x / w) * dw as f32)
+        .clamp(0.0, dw.saturating_sub(1) as f32)
+        .round() as i32;
+    let py = ((y / h) * dh as f32)
+        .clamp(0.0, dh.saturating_sub(1) as f32)
+        .round() as i32;
+    (px, py)
+}
+
+pub fn open_control(s: &mut State, name: &str) {
+    let Some(sdk) = Sdk::discover() else {
+        toast(
+            s,
+            "Android SDK not found",
+            Some(view::SDK_MISSING.to_string()),
+            true,
+        );
+        return;
+    };
+    let Some(running) = s
+        .data
+        .as_ref()
+        .and_then(|d| d.running.iter().find(|r| r.avd == name))
+        .cloned()
+    else {
+        toast(
+            s,
+            "Emulator is not running",
+            Some(format!("Start \"{name}\" first, then open its screen.")),
+            true,
+        );
+        return;
+    };
+    let display = s
+        .data
+        .as_ref()
+        .and_then(|d| d.avds.iter().find(|a| a.name == name))
+        .map(|a| a.display_name.clone())
+        .unwrap_or_else(|| name.to_string());
+    let (tx, rx) = mpsc::channel::<FrameMsg>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let waker = s.waker.clone();
+    let serial = running.serial.clone();
+    let sdk_thread = sdk.clone();
+    std::thread::spawn(move || {
+        loop {
+            if stop_thread.load(Ordering::Relaxed) {
+                break;
+            }
+            match device::screenshot_raw(&sdk_thread, &serial) {
+                Ok(raw) => {
+                    let scaled = device::downscale_rgba(&raw, 270);
+                    let message = FrameMsg::Frame {
+                        width: scaled.width,
+                        height: scaled.height,
+                        rgba: scaled.rgba,
+                        device: (raw.width, raw.height),
+                    };
+                    if tx.send(message).is_err() {
+                        break;
+                    }
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(FrameMsg::Error(error));
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
+                    break;
+                }
+            }
+            for _ in 0..3 {
+                if stop_thread.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    });
+    s.control = Some(Control {
+        avd: name.to_string(),
+        display,
+        serial: running.serial,
+        rx,
+        stop,
+        frame: None,
+        device_size: (0, 0),
+        error: None,
+        text: TextEdit::default(),
+    });
+}
+
+pub fn close_control(s: &mut State) {
+    if let Some(control) = s.control.take() {
+        control.stop.store(true, Ordering::Relaxed);
+    }
+    request_refresh(s);
+}
+
+pub fn control_command(s: &mut State, cmd: ControlCmd) {
+    let Some(control) = &s.control else { return };
+    let serial = control.serial.clone();
+    s.control_action
+        .request(cmd, move |cmd| -> Result<(), String> {
+            let sdk = Sdk::discover().ok_or_else(|| view::SDK_MISSING.to_string())?;
+            match cmd {
+                ControlCmd::Tap(x, y) => device::input_tap(&sdk, &serial, x, y),
+                ControlCmd::Key(key) => device::input_key(&sdk, &serial, &key),
+                ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
+                    device::input_swipe(&sdk, &serial, x1, y1, x2, y2, ms)
+                }
+                ControlCmd::Type { text, enter } => {
+                    device::input_text(&sdk, &serial, &text)?;
+                    if enter {
+                        std::thread::sleep(Duration::from_millis(150));
+                        device::input_key(&sdk, &serial, "enter")?;
+                    }
+                    Ok(())
+                }
+            }
+        });
+}
+
+pub fn control_key(s: &mut State, key: &str) {
+    control_command(s, ControlCmd::Key(key.to_string()));
+}
+
+pub fn control_scroll(s: &mut State, down: bool) {
+    let Some(control) = &s.control else { return };
+    let (dw, dh) = control.device_size;
+    if dw == 0 || dh == 0 {
+        return;
+    }
+    let cx = (dw / 2) as i32;
+    let upper = (dh as f32 * 0.28) as i32;
+    let lower = (dh as f32 * 0.72) as i32;
+    let (y1, y2) = if down { (lower, upper) } else { (upper, lower) };
+    control_command(
+        s,
+        ControlCmd::Swipe {
+            x1: cx,
+            y1,
+            x2: cx,
+            y2,
+            ms: 320,
+        },
+    );
+}
+
+pub fn send_control_text(s: &mut State, enter: bool) {
+    let Some(control) = s.control.as_mut() else {
+        return;
+    };
+    let text = control.text.text.clone();
+    if text.is_empty() && !enter {
+        return;
+    }
+    control.text = TextEdit::default();
+    if text.is_empty() {
+        control_command(s, ControlCmd::Key("enter".into()));
+    } else {
+        control_command(s, ControlCmd::Type { text, enter });
+    }
+}
+
+// ---------------------------------------------------------------- one-call setup
+
+fn percent_in(line: &str) -> Option<f32> {
+    let percent = line.find('%')?;
+    let bytes = line.as_bytes();
+    let mut start = percent;
+    while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+        start -= 1;
+    }
+    if start == percent {
+        return None;
+    }
+    line[start..percent]
+        .parse::<f32>()
+        .ok()
+        .map(|v| (v / 100.0).clamp(0.0, 1.0))
+}
+
+pub fn start_setup(s: &mut State) {
+    if s.setup_job.is_some() {
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<SetupMsg>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = cancel.clone();
+    let waker = s.waker.clone();
+    std::thread::spawn(move || {
+        let request = setup::QuickSetup {
+            root: None,
+            name: String::new(),
+            image: None,
+            device: None,
+            ram_mb: Some(2048),
+            cores: Some(2),
+            disk_gb: Some(8),
+            start: true,
+            headless: false,
+            boot_timeout_s: 300,
+        };
+        let mut on_line = |line: &str| {
+            let _ = tx.send(SetupMsg::Line(line.to_string()));
+            if let Some(wake) = &waker {
+                wake();
+            }
+        };
+        let result = setup::quick_setup(&request, Some(&cancel_thread), &mut on_line);
+        let _ = tx.send(SetupMsg::Done(result.map(Box::new)));
+        if let Some(wake) = &waker {
+            wake();
+        }
+    });
+    s.setup_job = Some(SetupJob {
+        rx,
+        cancel,
+        status: "Checking the Android SDK…".into(),
+        progress: None,
+        cancelling: false,
+    });
+}
+
+pub fn cancel_setup(s: &mut State) {
+    if let Some(job) = s.setup_job.as_mut() {
+        job.cancel.store(true, Ordering::Relaxed);
+        job.cancelling = true;
+        job.status = "Cancelling…".into();
+    }
 }
 
 pub fn open_create(s: &mut State) {
@@ -660,7 +972,26 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(s.next_refresh);
     }
     if let Some(data) = s.refresh.take() {
+        let sdk_missing = data.sdk.is_none();
         s.data = Some(data);
+        if s.env.is_none() && sdk_missing {
+            s.env_loader.request((), |_| setup::environment_report());
+        }
+        if let Some(control) = s.control.as_mut() {
+            let still_running = s
+                .data
+                .as_ref()
+                .is_some_and(|d| d.running.iter().any(|r| r.avd == control.avd));
+            if !still_running && control.error.is_none() {
+                control.error = Some("The emulator stopped".to_string());
+                control.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        changed = true;
+    }
+
+    if let Some(report) = s.env_loader.take() {
+        s.env = Some(report);
         changed = true;
     }
 
@@ -818,6 +1149,110 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.next_refresh = 0.0;
     }
 
+    // Live emulator preview frames.
+    let mut frame_received = false;
+    let mut frame_error: Option<String> = None;
+    if let Some(control) = s.control.as_mut() {
+        loop {
+            match control.rx.try_recv() {
+                Ok(FrameMsg::Frame {
+                    width,
+                    height,
+                    rgba,
+                    device,
+                }) => {
+                    match &control.frame {
+                        Some(pixels) => {
+                            let _ = pixels.replace(width, height, rgba);
+                        }
+                        None => control.frame = Some(Pixels::from_rgba(width, height, rgba)),
+                    }
+                    control.device_size = device;
+                    control.error = None;
+                    frame_received = true;
+                }
+                Ok(FrameMsg::Error(error)) => {
+                    frame_error = Some(error);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+    }
+    if frame_received {
+        changed = true;
+    }
+    if let Some(error) = frame_error {
+        if let Some(control) = s.control.as_mut() {
+            control.error = Some(error);
+            control.stop.store(true, Ordering::Relaxed);
+        }
+        changed = true;
+    }
+    if let Some(result) = s.control_action.take()
+        && let Err(error) = result
+    {
+        toast(s, "Emulator command failed", Some(error), true);
+        changed = true;
+    }
+
+    // One-call setup progress.
+    let mut setup_done: Option<Result<Box<setup::QuickSetupResult>, String>> = None;
+    if let Some(job) = s.setup_job.as_mut() {
+        loop {
+            match job.rx.try_recv() {
+                Ok(SetupMsg::Line(line)) => {
+                    if let Some(percent) = percent_in(&line) {
+                        job.progress = Some(percent);
+                    } else if !line.trim().is_empty() {
+                        job.progress = None;
+                    }
+                    if !line.trim().is_empty() {
+                        job.status = line;
+                    }
+                    changed = true;
+                }
+                Ok(SetupMsg::Done(result)) => {
+                    setup_done = Some(result);
+                    changed = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    setup_done = Some(Err("the setup thread ended unexpectedly".into()));
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(result) = setup_done {
+        s.setup_job = None;
+        s.next_refresh = 0.0;
+        s.env_loader.request((), |_| setup::environment_report());
+        match result {
+            Ok(resolved) => toast(
+                s,
+                format!("Emulator ready: {}", resolved.avd.name),
+                Some(format!(
+                    "SDK: {} · The AVD is booting; open Control when it shows Running.",
+                    resolved.root
+                )),
+                false,
+            ),
+            Err(error) if error == "cancelled" => toast(s, "Setup cancelled", None, false),
+            Err(error) => {
+                let description = if error.chars().count() > 260 {
+                    format!("{}…", error.chars().take(260).collect::<String>())
+                } else {
+                    error
+                };
+                toast(s, "Quick setup failed", Some(description), true);
+            }
+        }
+        changed = true;
+    }
+
     changed
 }
 
@@ -827,7 +1262,9 @@ fn setup(s: &mut State, waker: Waker) {
     s.action.set_waker(waker.clone());
     s.devices_loader.set_waker(waker.clone());
     s.images_loader.set_waker(waker.clone());
-    s.packages_loader.set_waker(waker);
+    s.packages_loader.set_waker(waker.clone());
+    s.env_loader.set_waker(waker.clone());
+    s.control_action.set_waker(waker);
 }
 
 pub fn build_app() -> App<State> {
@@ -1148,11 +1585,173 @@ fn scene_toast(s: &mut State) {
     });
 }
 
+/// A synthetic 270x600 "phone screen" used by the control demo scene and tests: a dark
+/// gradient with an accent header, list cards and a bottom navigation bar.
+pub fn demo_screen_pixels() -> Pixels {
+    const W: usize = 270;
+    const H: usize = 600;
+    let mut rgba = vec![0u8; W * H * 4];
+    // Background gradient (deep indigo to slate teal).
+    for y in 0..H {
+        let t = y as f32 / H as f32;
+        for x in 0..W {
+            let i = (y * W + x) * 4;
+            rgba[i] = (15.0 + 14.0 * t) as u8;
+            rgba[i + 1] = (23.0 + 32.0 * t) as u8;
+            rgba[i + 2] = (42.0 + 38.0 * (1.0 - t)) as u8;
+            rgba[i + 3] = 255;
+        }
+    }
+    let fill_rect = |rgba: &mut Vec<u8>,
+                     x0: usize,
+                     y0: usize,
+                     w: usize,
+                     h: usize,
+                     radius: usize,
+                     c: (u8, u8, u8)| {
+        for y in y0..(y0 + h).min(H) {
+            for x in x0..(x0 + w).min(W) {
+                let dx = if x < x0 + radius {
+                    x0 + radius - x
+                } else if x >= x0 + w - radius {
+                    x - (x0 + w - radius - 1)
+                } else {
+                    0
+                };
+                let dy = if y < y0 + radius {
+                    y0 + radius - y
+                } else if y >= y0 + h - radius {
+                    y - (y0 + h - radius - 1)
+                } else {
+                    0
+                };
+                if dx * dx + dy * dy <= radius * radius {
+                    let i = (y * W + x) * 4;
+                    rgba[i] = c.0;
+                    rgba[i + 1] = c.1;
+                    rgba[i + 2] = c.2;
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+    };
+    // Accent header card.
+    fill_rect(&mut rgba, 18, 42, 234, 104, 16, (56, 189, 248));
+    fill_rect(&mut rgba, 32, 62, 120, 12, 6, (12, 44, 78));
+    fill_rect(&mut rgba, 32, 84, 176, 8, 4, (186, 230, 253));
+    fill_rect(&mut rgba, 32, 100, 140, 8, 4, (125, 211, 252));
+    // Status bar dots.
+    fill_rect(&mut rgba, 18, 14, 44, 8, 4, (148, 163, 184));
+    fill_rect(&mut rgba, 224, 14, 28, 8, 4, (148, 163, 184));
+    // List cards with an icon dot and two text bars.
+    for row in 0..6 {
+        let y = 170 + row * 58;
+        fill_rect(&mut rgba, 18, y, 234, 48, 12, (30, 41, 59));
+        fill_rect(&mut rgba, 30, y + 12, 24, 24, 12, (56, 189, 248));
+        fill_rect(
+            &mut rgba,
+            66,
+            y + 12,
+            110 + (row % 3) * 18,
+            8,
+            4,
+            (226, 232, 240),
+        );
+        fill_rect(
+            &mut rgba,
+            66,
+            y + 27,
+            70 + (row % 2) * 26,
+            6,
+            3,
+            (100, 116, 139),
+        );
+        fill_rect(&mut rgba, 226, y + 20, 8, 8, 4, (100, 116, 139));
+    }
+    // Bottom navigation bar with a raised accent button.
+    fill_rect(&mut rgba, 0, 540, W, 60, 0, (15, 23, 42));
+    fill_rect(&mut rgba, 30, 558, 12, 12, 6, (148, 163, 184));
+    fill_rect(&mut rgba, 92, 558, 12, 12, 6, (148, 163, 184));
+    fill_rect(&mut rgba, 178, 558, 12, 12, 6, (148, 163, 184));
+    fill_rect(&mut rgba, 226, 558, 12, 12, 6, (148, 163, 184));
+    fill_rect(&mut rgba, 119, 548, 32, 32, 16, (56, 189, 248));
+    Pixels::from_rgba(W as u32, H as u32, rgba)
+}
+
+fn scene_control(s: &mut State) {
+    *s = demo_state();
+    let (tx, rx) = mpsc::channel::<FrameMsg>();
+    std::mem::forget(tx);
+    s.control = Some(Control {
+        avd: "Pixel_8_API_36".to_string(),
+        display: "Pixel 8".to_string(),
+        serial: "emulator-5554".to_string(),
+        rx,
+        stop: Arc::new(AtomicBool::new(false)),
+        frame: Some(demo_screen_pixels()),
+        device_size: (1080, 2400),
+        error: None,
+        text: TextEdit::new(""),
+    });
+}
+
+pub fn demo_env() -> setup::EnvReport {
+    setup::EnvReport {
+        sdk_root: "/home/you/Android/Sdk".to_string(),
+        sdk_found: false,
+        sdk_manager: None,
+        avd_manager: None,
+        adb: None,
+        emulator: None,
+        avd_home: "/home/you/.android/avd".to_string(),
+        java: Some("openjdk version \"21.0.13.1\" 2026-11-17 LTS".to_string()),
+        kvm: true,
+        curl: true,
+        unzip: true,
+        host_abi: "x86_64".to_string(),
+        disk_free_gb: Some(93.4),
+        installed_images: 0,
+        avds: 0,
+        next_step: "bootstrap_sdk".to_string(),
+    }
+}
+
+fn scene_setup(s: &mut State) {
+    *s = demo_state();
+    if let Some(data) = s.data.as_mut() {
+        data.sdk = None;
+        data.avds.clear();
+        data.running.clear();
+    }
+    s.env = Some(demo_env());
+}
+
+fn scene_setup_progress(s: &mut State) {
+    *s = demo_state();
+    if let Some(data) = s.data.as_mut() {
+        data.sdk = None;
+        data.avds.clear();
+        data.running.clear();
+    }
+    s.env = Some(demo_env());
+    let (tx, rx) = mpsc::channel::<SetupMsg>();
+    std::mem::forget(tx);
+    s.setup_job = Some(SetupJob {
+        rx,
+        cancel: Arc::new(AtomicBool::new(false)),
+        status: "system image: 64%".to_string(),
+        progress: Some(0.64),
+        cancelling: false,
+    });
+}
+
 pub type Scene = (&'static str, fn(&mut State));
 
 pub const SCENES: &[Scene] = &[
     ("overview", scene_overview),
     ("no-sdk", scene_no_sdk),
+    ("setup", scene_setup),
+    ("setup-progress", scene_setup_progress),
     ("empty", scene_empty),
     ("create", scene_create),
     ("create-image-select", scene_create_image_select),
@@ -1160,6 +1759,7 @@ pub const SCENES: &[Scene] = &[
     ("confirm", scene_confirm),
     ("packages", scene_packages),
     ("toast", scene_toast),
+    ("control", scene_control),
 ];
 
 fn main() {
@@ -1175,6 +1775,35 @@ mod tests {
         assert!(api_level("android-37.0") > api_level("android-9"));
         assert_eq!(api_level("android-36"), 36);
         assert_eq!(api_level("canary"), 0);
+    }
+
+    #[test]
+    fn pointer_positions_map_to_device_pixels() {
+        assert_eq!(map_pointer(0.0, 0.0, 243.0, 540.0, 1080, 2400), (0, 0));
+        assert_eq!(
+            map_pointer(121.5, 270.0, 243.0, 540.0, 1080, 2400),
+            (540, 1200)
+        );
+        assert_eq!(
+            map_pointer(300.0, 600.0, 243.0, 540.0, 1080, 2400),
+            (1079, 2399)
+        );
+        assert_eq!(map_pointer(10.0, 10.0, 0.0, 540.0, 1080, 2400), (0, 0));
+        assert_eq!(map_pointer(-5.0, -5.0, 243.0, 540.0, 1080, 2400), (0, 0));
+    }
+
+    #[test]
+    fn setup_progress_percentages_are_parsed() {
+        assert_eq!(percent_in("system image: 64%"), Some(0.64));
+        assert_eq!(percent_in("emulator: 100%"), Some(1.0));
+        assert_eq!(percent_in("Downloading Android command-line tools…"), None);
+        assert_eq!(percent_in("no digits %"), None);
+    }
+
+    #[test]
+    fn demo_screen_pixels_is_a_valid_rgba_image() {
+        let pixels = demo_screen_pixels();
+        assert_eq!(pixels.size(), (270, 600));
     }
 
     #[test]

@@ -8,8 +8,10 @@ pub mod avd;
 pub mod device;
 pub mod packages;
 pub mod sdk;
+pub mod setup;
 
 pub use avd::{Avd, CreateAvd, LaunchOptions};
 pub use device::{BootInfo, RefTable, RunningEmulator, SnapNode, Snapshot, UiNode};
 pub use packages::{DeviceDef, Package, SystemImage};
 pub use sdk::Sdk;
+pub use setup::{EnvReport, QuickSetup, QuickSetupResult};

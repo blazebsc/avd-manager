@@ -417,6 +417,38 @@ pub fn install_package(
     }
 }
 
+/// Uninstall an SDK package with `sdkmanager --uninstall`.
+pub fn uninstall_package(sdk: &Sdk, package: &str) -> Result<String, String> {
+    if package.trim().is_empty()
+        || package.starts_with('-')
+        || package.chars().any(char::is_whitespace)
+    {
+        return Err(format!("invalid package path: {package:?}"));
+    }
+    let sdkmanager = sdk.sdkmanager()?;
+    let output = sdk.output_with_input(
+        sdkmanager,
+        &["--uninstall", package],
+        Some(&"y\n".repeat(16)),
+    )?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success()
+        || combined
+            .lines()
+            .any(|l| l.trim_start().starts_with("Error:"))
+    {
+        return Err(format!(
+            "sdkmanager --uninstall failed: {}",
+            combined.trim()
+        ));
+    }
+    Ok(combined.trim().to_string())
+}
+
 /// True when the package is a system image for this host's ABI.
 pub fn is_host_system_image(path: &str) -> bool {
     path.starts_with("system-images;") && package_parts(path).last() == Some(&host_abi())

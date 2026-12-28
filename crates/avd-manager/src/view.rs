@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use rune::{Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{
+    Cx, El, PointerButton, PointerEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text,
+};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Field, Kit, Progress, Select,
     SelectAppearance, Spinner, TextInput, Toast, ToastRegion,
@@ -13,10 +15,12 @@ use avd_core::device::RunningEmulator;
 use avd_core::packages;
 
 use crate::{
-    ActionRequest, Confirm, ConfirmKind, FormMode, InstallJob, State, cancel_install, close_form,
-    close_packages, close_selects, open_create, open_edit, open_packages, reload_packages,
-    request_action, request_refresh, set_device_choice, set_image_choice, start_install,
-    submit_form, toggle_device_open, toggle_image_open,
+    ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, State,
+    cancel_install, cancel_setup, close_control, close_form, close_packages, close_selects,
+    control_command, control_key, control_scroll, map_pointer, open_control, open_create,
+    open_edit, open_packages, reload_packages, request_action, request_refresh, send_control_text,
+    set_device_choice, set_image_choice, start_install, start_setup, submit_form,
+    toggle_device_open, toggle_image_open,
 };
 
 pub const SDK_MISSING: &str = "Android SDK not found. Set ANDROID_HOME to an SDK folder that has \
@@ -37,7 +41,11 @@ fn row_title_style() -> TextStyle {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
     let mut layer: Vec<El> = Vec::new();
-    let body = main_body(s, &k);
+    let body = if s.control.is_some() {
+        control_page(s, &k)
+    } else {
+        main_body(s, &k)
+    };
     confirm_dialog(s, &k, &mut layer);
     form_dialog(s, &k, &mut layer);
     packages_dialog(s, &k, &mut layer);
@@ -128,6 +136,9 @@ fn header(s: &State, k: &Kit, subtitle: &str) -> El {
 }
 
 fn content(s: &State, k: &Kit) -> El {
+    if s.setup_job.is_some() {
+        return centered(k, setup_progress(s, k));
+    }
     match &s.data {
         None => centered(
             k,
@@ -137,33 +148,16 @@ fn content(s: &State, k: &Kit) -> El {
                 .child(Spinner::new().build(k))
                 .child(text("Loading virtual devices…").font(k.ty.ui).color(k.c.text_muted)),
         ),
-        Some(data) if data.sdk.is_none() => centered(
-            k,
-            col()
-                .max_w(640.0)
-                .gap(12.0)
-                .child(Callout::warning().title("No Android SDK found").description(SDK_MISSING).build(k))
-                .child(
-                    row()
-                        .w_full()
-                        .justify_end()
-                        .child(
-                            Button::new("Refresh")
-                                .variant(ButtonVariant::Outline)
-                                .on_press(|s: &mut State| request_refresh(s))
-                                .build(k),
-                        ),
-                ),
-        ),
+        Some(data) if data.sdk.is_none() => centered(k, setup_onboarding(s, k)),
         Some(data) if data.avds.is_empty() => centered(
             k,
             col()
-                .max_w(520.0)
+                .max_w(540.0)
                 .items_center()
                 .gap(10.0)
                 .child(text("No virtual devices yet").font(heading_style()).color(k.c.text_base))
                 .child(
-                    text("Create an AVD from a system image, or download a system image first under SDK packages.")
+                    text("Quick setup installs a system image if needed, creates a Pixel AVD and boots it. Or pick the image and hardware yourself with New AVD.")
                         .font(k.ty.small)
                         .color(k.c.text_muted),
                 )
@@ -172,18 +166,26 @@ fn content(s: &State, k: &Kit) -> El {
                     row()
                         .gap(8.0)
                         .child(
-                            Button::new("SDK packages")
-                                .variant(ButtonVariant::Outline)
-                                .on_press(|s: &mut State| open_packages(s))
+                            Button::new("Quick setup")
+                                .variant(ButtonVariant::Contrast)
+                                .help("Install missing packages, create a Pixel AVD and boot it")
+                                .on_press(|s: &mut State| start_setup(s))
                                 .build(k)
-                                .key("empty-packages"),
+                                .key("empty-quick-setup"),
                         )
                         .child(
                             Button::new("New AVD")
-                                .variant(ButtonVariant::Contrast)
+                                .variant(ButtonVariant::Outline)
                                 .on_press(|s: &mut State| open_create(s))
                                 .build(k)
                                 .key("empty-new-avd"),
+                        )
+                        .child(
+                            Button::new("SDK packages")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|s: &mut State| open_packages(s))
+                                .build(k)
+                                .key("empty-packages"),
                         ),
                 ),
         ),
@@ -206,6 +208,492 @@ fn content(s: &State, k: &Kit) -> El {
     }
 }
 
+fn env_line(k: &Kit, ok: bool, label: &str, detail: &str) -> El {
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(if ok { "✓" } else { "✗" })
+                .font(k.ty.ui_medium)
+                .color(if ok { k.c.success.fg } else { k.c.danger.fg })
+                .w(16.0),
+        )
+        .child(
+            text(label.to_string())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .w(170.0),
+        )
+        .child(
+            text(detail.to_string())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn setup_onboarding(s: &State, k: &Kit) -> El {
+    let mut panel = col()
+        .max_w(660.0)
+        .gap(14.0)
+        .child(text("Set up Android emulation").font(heading_style()).color(k.c.text_base))
+        .child(
+            text("AVD Manager can install everything it needs — Google's SDK command-line tools, the emulator, platform-tools and a system image (about 1.5 GB) — then create an AVD and boot it.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    match &s.env {
+        Some(env) => {
+            let java_ok = env.java.is_some();
+            let tools_ok = env.curl && env.unzip;
+            let disk_ok = env.disk_free_gb.is_none_or(|gb| gb >= 8.0);
+            let mut checks = col()
+                .w_full()
+                .gap(8.0)
+                .padding(14.0)
+                .radius(k.radius.md)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .child(env_line(k, true, "SDK folder", &env.sdk_root))
+                .child(env_line(
+                    k,
+                    java_ok,
+                    "Java runtime",
+                    env.java
+                        .as_deref()
+                        .unwrap_or("not found — install a JDK (17 or newer)"),
+                ))
+                .child(env_line(
+                    k,
+                    env.kvm,
+                    "Hardware acceleration",
+                    if env.kvm {
+                        "/dev/kvm is available"
+                    } else {
+                        "/dev/kvm is missing — emulators will be very slow"
+                    },
+                ))
+                .child(env_line(
+                    k,
+                    tools_ok,
+                    "Download tools",
+                    if tools_ok {
+                        "curl and unzip are available"
+                    } else {
+                        "curl and unzip are needed to download the SDK tools"
+                    },
+                ));
+            if let Some(gb) = env.disk_free_gb {
+                checks = checks.child(env_line(
+                    k,
+                    disk_ok,
+                    "Disk space",
+                    &format!("{gb:.1} GB free (about 8 GB recommended)"),
+                ));
+            }
+            panel = panel.child(checks);
+            if !java_ok || !tools_ok {
+                panel = panel.child(
+                    Callout::warning()
+                        .title("Some requirements are missing")
+                        .description(
+                            "Install the missing pieces marked above, then press Retry checks.",
+                        )
+                        .build(k),
+                );
+            }
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Retry checks")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut State| request_refresh(s))
+                            .build(k)
+                            .key("setup-retry"),
+                    )
+                    .child(
+                        Button::new("Set up automatically")
+                            .variant(ButtonVariant::Contrast)
+                            .disabled(!java_ok || !tools_ok)
+                            .on_press(|s: &mut State| start_setup(s))
+                            .build(k)
+                            .key("setup-start"),
+                    ),
+            );
+        }
+        None => {
+            panel = panel.child(
+                row().w_full().justify_end().child(
+                    Button::new("Check requirements")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut State| request_refresh(s))
+                        .build(k)
+                        .key("setup-retry"),
+                ),
+            );
+        }
+    }
+    panel
+}
+
+fn setup_progress(s: &State, k: &Kit) -> El {
+    let Some(job) = &s.setup_job else {
+        return col();
+    };
+    let percent = job
+        .progress
+        .map(|p| format!("{}%", (p * 100.0).round() as u32));
+    col()
+        .max_w(620.0)
+        .gap(12.0)
+        .child(text("Setting up your Android emulator").font(heading_style()).color(k.c.text_base))
+        .child(
+            text("Installing the SDK tools, emulator, platform-tools and a system image with sdkmanager, then creating and booting an AVD. The first run downloads about 1.5 GB; later runs reuse what is already installed.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            col()
+                .key("setup-card")
+                .w_full()
+                .gap(8.0)
+                .padding(16.0)
+                .radius(k.radius.md)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(job.status.clone())
+                                .font(k.ty.ui_compact)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(text(percent.unwrap_or_default()).font(k.ty.small).color(k.c.text_muted)),
+                )
+                .child(Progress::new(job.progress).height(8.0).build(k)),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(job.cancelling)
+                        .on_press(|s: &mut State| cancel_setup(s))
+                        .build(k)
+                        .key("setup-cancel"),
+                ),
+        )
+}
+
+// ---------------------------------------------------------------- live emulator control page
+
+fn control_page(s: &State, k: &Kit) -> El {
+    let Some(control) = &s.control else {
+        return main_body(s, k);
+    };
+    let running = s
+        .data
+        .as_ref()
+        .is_some_and(|d| d.running.iter().any(|r| r.avd == control.avd));
+    let live = running && control.error.is_none();
+    let header = row()
+        .key("control-header")
+        .w_full()
+        .px(28.0)
+        .py(16.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            Button::new("← Devices")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| close_control(s))
+                .build(k)
+                .key("control-back"),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            text(control.display.clone())
+                                .font(title_style())
+                                .color(k.c.text_base),
+                        )
+                        .child(if live {
+                            Badge::new("Live").variant(BadgeVariant::Success).build(k)
+                        } else {
+                            Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k)
+                        })
+                        .child(
+                            text(control.serial.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                        ),
+                )
+                .child(
+                    text("Click the screen to tap · type and press keys from the panel")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            Button::new("Stop emulator")
+                .variant(ButtonVariant::Outline)
+                .disabled(!running)
+                .on_press(|s: &mut State| {
+                    if let Some(name) = s.control.as_ref().map(|c| c.avd.clone()) {
+                        request_action(s, ActionRequest::Stop { name });
+                    }
+                })
+                .build(k)
+                .key("control-stop"),
+        );
+    col()
+        .key("control-page")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(k.c.border_base))
+        .child(
+            el().w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .padding(20.0)
+                .child(
+                    row()
+                        .key("control-layout")
+                        .gap(30.0)
+                        .center_y()
+                        .child(control_preview(control, k))
+                        .child(control_panel(control, k)),
+                ),
+        )
+}
+
+fn control_preview(control: &Control, k: &Kit) -> El {
+    let screen = match &control.frame {
+        Some(pixels) => el()
+            .key("device-screen")
+            .h(540.0)
+            .radius(18.0)
+            .pixels(pixels)
+            .on_any_press(
+                |s: &mut State, button: PointerButton, p: PointerEvent, _tx: &mut Tx| {
+                    if button != PointerButton::Primary {
+                        return;
+                    }
+                    let Some(control) = s.control.as_ref() else {
+                        return;
+                    };
+                    if control.frame.is_none() || control.error.is_some() {
+                        return;
+                    }
+                    let (x, y) = map_pointer(
+                        p.x,
+                        p.y,
+                        p.w,
+                        p.h,
+                        control.device_size.0,
+                        control.device_size.1,
+                    );
+                    control_command(s, ControlCmd::Tap(x, y));
+                },
+            ),
+        None => el()
+            .key("device-placeholder")
+            .w(243.0)
+            .h(540.0)
+            .radius(18.0)
+            .fill(k.c.layer_02)
+            .center()
+            .child(
+                col()
+                    .items_center()
+                    .gap(10.0)
+                    .child(Spinner::new().build(k))
+                    .child(
+                        text("Connecting to the emulator…")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            ),
+    };
+    el().key("device-bezel")
+        .padding(10.0)
+        .radius(26.0)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .child(screen)
+}
+
+fn control_section(k: &Kit, title: &str, content: El) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(title.to_string())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(content)
+}
+
+fn control_key_button(label: &str, key: &'static str, element_key: &'static str, k: &Kit) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .on_press(move |s: &mut State| control_key(s, key))
+        .build(k)
+        .key(element_key)
+        .grow(1.0)
+}
+
+fn control_panel(control: &Control, k: &Kit) -> El {
+    let mut panel = col().key("control-panel").w(360.0).gap(14.0);
+    if let Some(error) = &control.error {
+        panel = panel.child(
+            Callout::danger()
+                .title("Emulator stopped")
+                .description(format!(
+                    "{error}. Go back to the device list and start the AVD again."
+                ))
+                .build(k),
+        );
+    }
+    panel = panel.child(control_section(
+        k,
+        "Navigation",
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(control_key_button("Back", "back", "nav-back", k))
+            .child(control_key_button("Home", "home", "nav-home", k))
+            .child(control_key_button(
+                "Recents",
+                "app_switch",
+                "nav-recents",
+                k,
+            ))
+            .child(control_key_button("Power", "power", "nav-power", k)),
+    ));
+    panel = panel.child(control_section(
+        k,
+        "Keys and scrolling",
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(control_key_button("Enter", "enter", "nav-enter", k))
+                    .child(control_key_button("Delete", "delete", "nav-delete", k))
+                    .child(control_key_button("Tab", "tab", "nav-tab", k))
+                    .child(control_key_button("Esc", "escape", "nav-escape", k)),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Scroll up")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut State| control_scroll(s, false))
+                            .build(k)
+                            .key("nav-scroll-up")
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Scroll down")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut State| control_scroll(s, true))
+                            .build(k)
+                            .key("nav-scroll-down")
+                            .grow(1.0),
+                    ),
+            ),
+    ));
+    let text_field = Field::new()
+        .label("Type text")
+        .control(
+            TextInput::new(&control.text)
+                .placeholder("Text for the focused field on the device")
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.control.as_mut().expect("control open").text)
+                .on_submit(|s: &mut State, _tx: &mut Tx| send_control_text(s, false))
+                .build(k),
+        )
+        .build(k);
+    panel = panel.child(control_section(
+        k,
+        "Text",
+        col().w_full().gap(8.0).child(text_field).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    Button::new("Type")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut State| send_control_text(s, false))
+                        .build(k)
+                        .key("control-type")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Type + Enter")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut State| send_control_text(s, true))
+                        .build(k)
+                        .key("control-type-enter")
+                        .grow(1.0),
+                ),
+        ),
+    ));
+    let (dw, dh) = control.device_size;
+    let status = if dw > 0 {
+        format!("{dw} × {dh} px")
+    } else {
+        "waiting for the first frame…".to_string()
+    };
+    panel = panel.child(
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(text("Screen").font(k.ty.small_medium).color(k.c.text_muted))
+            .child(text(status).font(k.ty.small).color(k.c.text_faint))
+            .child(spacer())
+            .child(
+                text("Preview refreshes about once a second")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_faint),
+            ),
+    );
+    panel
+}
+
 fn centered(k: &Kit, child: El) -> El {
     el().w_full()
         .grow(1.0)
@@ -216,8 +704,20 @@ fn centered(k: &Kit, child: El) -> El {
         .child(child)
 }
 
+fn pretty_disk(disk: &str) -> String {
+    let disk = disk.trim();
+    if let Some(gb) = disk.strip_suffix(['G', 'g']) {
+        format!("{gb} GB")
+    } else if let Some(mb) = disk.strip_suffix(['M', 'm']) {
+        format!("{mb} MB")
+    } else {
+        disk.to_string()
+    }
+}
+
 fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
     let display = a.display_name.clone();
+    let id_label = (a.display_name != a.name).then(|| a.name.clone());
     let name_edit = a.name.clone();
     let name_wipe = a.name.clone();
     let name_delete = a.name.clone();
@@ -227,21 +727,31 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
     let mut actions = row().gap(6.0).center_y();
     match running {
         Some(_) => {
+            let name_control = a.name.clone();
             let name_stop = a.name.clone();
-            actions = actions.child(
-                Button::new("Stop")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(move |s: &mut State| {
-                        request_action(
-                            s,
-                            ActionRequest::Stop {
-                                name: name_stop.clone(),
-                            },
-                        );
-                    })
-                    .build(k)
-                    .key(format!("stop-{}", a.name)),
-            );
+            actions = actions
+                .child(
+                    Button::new("Control")
+                        .variant(ButtonVariant::Contrast)
+                        .help("View the screen and tap, type and press keys")
+                        .on_press(move |s: &mut State| open_control(s, &name_control))
+                        .build(k)
+                        .key(format!("control-{}", a.name)),
+                )
+                .child(
+                    Button::new("Stop")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut State| {
+                            request_action(
+                                s,
+                                ActionRequest::Stop {
+                                    name: name_stop.clone(),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("stop-{}", a.name)),
+                );
         }
         None => {
             let name_start = a.name.clone();
@@ -264,9 +774,9 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
                         .key(format!("start-{}", a.name)),
                 )
                 .child(
-                    Button::new("Cold")
+                    Button::new("Cold boot")
                         .variant(ButtonVariant::Outline)
-                        .help("Cold boot: ignore the saved snapshot")
+                        .help("Ignore the saved snapshot and boot from scratch")
                         .on_press(move |s: &mut State| {
                             request_action(
                                 s,
@@ -347,17 +857,27 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
     if a.cores > 0 {
         details.push(format!("{} cores", a.cores));
     }
-    if !a.disk.is_empty() {
-        details.push(format!("{} disk", a.disk));
+    let disk = pretty_disk(&a.disk);
+    if !disk.is_empty() {
+        details.push(disk);
     }
     if !a.device.is_empty() {
         details.push(a.device.clone());
     }
 
+    let mut title_row = row()
+        .gap(10.0)
+        .center_y()
+        .child(text(display).font(row_title_style()).color(k.c.text_base));
+    if let Some(id) = id_label {
+        title_row = title_row.child(text(id).font(k.ty.small).color(k.c.text_faint));
+    }
+    title_row = title_row.child(status);
+
     col()
         .key(format!("avd-{}", a.name))
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .padding(16.0)
         .radius(k.radius.md)
         .fill(k.c.bg_base)
@@ -368,31 +888,14 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .child(text(display).font(row_title_style()).color(k.c.text_base))
-                                .child(status),
-                        )
-                        .child(
-                            text(details.join(" · "))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
+                    col().grow(1.0).min_w(0.0).gap(4.0).child(title_row).child(
+                        text(details.join(" · "))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
                 )
                 .child(actions),
-        )
-        .child(
-            text(format!("{} · {}", a.name, a.dir.display()))
-                .font(k.ty.text_xsmall)
-                .color(k.c.text_faint)
-                .truncate(),
         )
 }
 
@@ -639,7 +1142,12 @@ fn form_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     }
 
     if let Some(error) = &f.error {
-        body = body.child(text(error.clone()).font(k.ty.small).color(k.c.danger.fg));
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap(),
+        );
     }
 
     let footer = row()
@@ -983,6 +1491,10 @@ mod tests {
         assert!(rt.find("cold-Pixel_Tablet_API_36").is_some());
         assert!(rt.find("new-avd").is_some());
         assert!(rt.find("packages-btn").is_some());
+        assert!(
+            rt.find("control-Pixel_8_API_36").is_some(),
+            "running AVD offers Control"
+        );
     }
 
     #[test]
@@ -1087,5 +1599,96 @@ mod tests {
             assert!(rt.find("new-avd").is_some(), "{scene} header still renders");
             assert!(rt.find("refresh").is_some());
         }
+    }
+
+    #[test]
+    fn control_page_taps_sends_text_and_returns_to_the_list() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            crate::scene_control(s);
+            if let Some(control) = s.control.as_mut() {
+                // Point at a serial that does not exist so test clicks never touch a device.
+                control.serial = "emulator-9999".to_string();
+            }
+        });
+        rt.frame(0.0);
+        assert!(rt.find("device-screen").is_some(), "preview pixels render");
+        assert!(rt.find("device-bezel").is_some());
+        assert!(rt.find("nav-back").is_some());
+        assert!(rt.find("nav-scroll-down").is_some());
+        assert!(rt.find("control-type").is_some());
+
+        // Tapping the preview queues a tap command without panicking.
+        let (x, y) = rt.find("device-screen").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        // Typing clears the field immediately and queues the text command.
+        rt.update(|s, _| {
+            s.control.as_mut().unwrap().text = TextEdit::new("hello");
+        });
+        rt.frame(0.0);
+        click(&mut rt, "control-type");
+        assert_eq!(rt.state.control.as_ref().unwrap().text.text, "");
+
+        // Back returns to the device list.
+        click(&mut rt, "control-back");
+        rt.frame(0.0);
+        assert!(rt.state.control.is_none());
+        assert!(rt.find("new-avd").is_some());
+    }
+
+    #[test]
+    fn control_page_shows_placeholder_before_the_first_frame_and_error_when_stopped() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            crate::scene_control(s);
+            let control = s.control.as_mut().unwrap();
+            control.frame = None;
+            control.device_size = (0, 0);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("device-placeholder").is_some());
+        assert!(rt.find("device-screen").is_none());
+
+        rt.update(|s, _| {
+            let control = s.control.as_mut().unwrap();
+            control.error = Some("device offline".to_string());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("control-stop").is_some());
+    }
+
+    #[test]
+    fn setup_scenes_render_onboarding_and_progress() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| crate::scene_setup(s));
+        rt.frame(0.0);
+        assert!(rt.find("setup-start").is_some());
+        assert!(rt.find("setup-retry").is_some());
+        assert!(rt.find("new-avd").is_some(), "header remains visible");
+
+        rt.update(|s, _| crate::scene_setup_progress(s));
+        rt.frame(0.0);
+        assert!(rt.find("setup-card").is_some());
+        assert!(rt.find("setup-cancel").is_some());
+        assert!(rt.find("setup-start").is_none());
+    }
+
+    #[test]
+    fn empty_state_offers_quick_setup() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            *s = crate::demo_state();
+            if let Some(data) = s.data.as_mut() {
+                data.avds.clear();
+                data.running.clear();
+            }
+        });
+        rt.frame(0.0);
+        assert!(rt.find("empty-quick-setup").is_some());
+        assert!(rt.find("empty-new-avd").is_some());
+        assert!(rt.find("empty-packages").is_some());
     }
 }

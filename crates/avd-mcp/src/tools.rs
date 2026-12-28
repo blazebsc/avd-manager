@@ -10,6 +10,7 @@ use avd_core::avd::{self, CreateAvd, LaunchOptions};
 use avd_core::device::{self, RefTable, Snapshot};
 use avd_core::packages;
 use avd_core::sdk::Sdk;
+use avd_core::setup;
 
 pub const SDK_MISSING: &str = "Android SDK not found. Set ANDROID_HOME (or ANDROID_SDK_ROOT) to an SDK with emulator/, cmdline-tools/latest/bin and platform-tools.";
 
@@ -46,6 +47,8 @@ impl Host {
 pub struct Outcome {
     pub text: String,
     pub json: Option<Value>,
+    /// Optional inline image content: (mime type, base64 data).
+    pub image: Option<(String, String)>,
 }
 
 impl Outcome {
@@ -53,20 +56,54 @@ impl Outcome {
         Outcome {
             text: text.into(),
             json: None,
+            image: None,
         }
     }
     fn json(value: Value) -> Outcome {
         Outcome {
             text: serde_json::to_string_pretty(&value).unwrap_or_default(),
             json: Some(value),
+            image: None,
         }
     }
     fn with_json(text: impl Into<String>, value: Value) -> Outcome {
         Outcome {
             text: text.into(),
             json: Some(value),
+            image: None,
         }
     }
+    fn with_image(mut self, mime: &str, base64_data: String) -> Outcome {
+        self.image = Some((mime.to_string(), base64_data));
+        self
+    }
+}
+
+/// Standard base64 with padding (for inline image content and resource blobs).
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------- argument helpers
@@ -398,6 +435,7 @@ pub fn tool_specs() -> Vec<Value> {
             json!({
                 "avd": p_avd(),
                 "path": {"type": "string", "description": "Local PNG path (default: system temp dir)."},
+                "inline": {"type": "boolean", "description": "Also return the PNG as image content in the MCP result (default false)."},
             }),
             &[],
         ),
@@ -552,6 +590,369 @@ pub fn tool_specs() -> Vec<Value> {
         ),
     );
 
+    // --- cloned AVDs, snapshots and SDK removal
+    add(
+        "avd_clone",
+        "Clone an AVD's configuration into a new AVD with a fresh data partition (copies config.ini and small files; excludes user data, caches and snapshots). Returns the new AVD as JSON.",
+        schema(
+            json!({
+                "name": {"type": "string", "description": "Existing AVD to copy."},
+                "new_name": {"type": "string", "description": "Name for the clone: letters, digits, '_', '.', '-' only."},
+            }),
+            &["name", "new_name"],
+        ),
+    );
+    add(
+        "avd_snapshots",
+        "List the emulator snapshots stored in an AVD's snapshots/ folder with their sizes. Returns JSON.",
+        schema(json!({ "name": {"type": "string"} }), &["name"]),
+    );
+    add(
+        "snapshot_save",
+        "Save a snapshot of the running emulator (`adb emu avd snapshot save <name>`); the screen freezes while saving.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "snapshot": {"type": "string", "description": "Snapshot name: letters, digits, '_', '-', '.'."},
+            }),
+            &["snapshot"],
+        ),
+    );
+    add(
+        "snapshot_load",
+        "Load a saved snapshot into the running emulator (`adb emu avd snapshot load <name>`). Take a new snapshot afterwards.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "snapshot": {"type": "string", "description": "Snapshot name from avd_snapshots."},
+            }),
+            &["snapshot"],
+        ),
+    );
+    add(
+        "snapshot_delete",
+        "Delete one snapshot folder from a stopped AVD. Refuses while the AVD is running. Returns JSON.",
+        schema(
+            json!({
+                "name": {"type": "string", "description": "AVD name."},
+                "snapshot": {"type": "string", "description": "Snapshot name from avd_snapshots."},
+            }),
+            &["name", "snapshot"],
+        ),
+    );
+    add(
+        "sdk_uninstall",
+        "Uninstall an SDK package with `sdkmanager --uninstall` (e.g. an unneeded system image). Returns JSON.",
+        schema(
+            json!({ "package": {"type": "string", "description": "Package path from sdk_list_packages / system_images."} }),
+            &["package"],
+        ),
+    );
+
+    // --- device info and settings
+    add(
+        "device_info",
+        "Hardware and OS details of the running emulator: model, manufacturer, Android version, SDK level, ABI, fingerprint, screen size, density, rotation and battery. Returns JSON.",
+        schema(json!({ "avd": p_avd() }), &[]),
+    );
+    add(
+        "device_rotate",
+        "Set the display rotation: 0/\"portrait\", 1/\"landscape\" (90°), 2 (upside down), 3 (270°). Freezes auto-rotation. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "rotation": {"type": ["string", "integer"], "description": "0-3, portrait or landscape."},
+            }),
+            &["rotation"],
+        ),
+    );
+    add(
+        "device_ui_mode",
+        "Switch dark mode: night = \"yes\" (dark), \"no\" (light) or \"auto\". Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "night": {"type": "string", "enum": ["yes", "no", "auto"]},
+            }),
+            &["night"],
+        ),
+    );
+    add(
+        "device_font_scale",
+        "Set the system font scale (0.5-3.0; 1.0 = default, 1.15 = large, 1.3 = largest). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "scale": {"type": "number", "description": "Font scale, 0.5 to 3.0."},
+            }),
+            &["scale"],
+        ),
+    );
+    add(
+        "device_animations",
+        "Turn window, transition and animator duration scales on (1.0) or off (0.0). Off makes UI automation faster and more stable. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "enabled": {"type": "boolean", "description": "true = normal animations, false = disabled."},
+            }),
+            &["enabled"],
+        ),
+    );
+    add(
+        "device_power",
+        "Power and lock control: \"wake\" turns the screen on, \"sleep\" turns it off, \"unlock\" wakes and swipes the keyguard away (no PIN/pattern). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "action": {"type": "string", "enum": ["wake", "sleep", "unlock"]},
+            }),
+            &["action"],
+        ),
+    );
+    add(
+        "device_location",
+        "Set the emulator's GPS location (emulator console `geo fix`). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "lat": {"type": "number", "description": "Latitude, -90 to 90."},
+                "lon": {"type": "number", "description": "Longitude, -180 to 180."},
+            }),
+            &["lat", "lon"],
+        ),
+    );
+    add(
+        "emulator_console",
+        "Run any emulator console command via `adb emu <command>`: e.g. \"power capacity 50\", \"power status charging\", \"network delay gprs\", \"network speed edge\", \"network status\", \"avd snapshot list\", \"geo fix <lon> <lat>\", \"gsm call <number>\", \"sms send <number> <text>\". Returns the console output.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "command": {"type": "string", "description": "Console command without the leading \"emu\", e.g. \"power capacity 50\"."},
+            }),
+            &["command"],
+        ),
+    );
+
+    // --- apps in detail
+    add(
+        "app_state",
+        "State of one package: installed version (versionName/versionCode), running/pid and whether it is the foreground app. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "package": {"type": "string", "description": "Android package name, e.g. com.example.app."},
+            }),
+            &["package"],
+        ),
+    );
+    add(
+        "app_clear_data",
+        "Clear all app data and cache (`pm clear <package>`), as if freshly installed. Stops the app. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "package": {"type": "string"},
+            }),
+            &["package"],
+        ),
+    );
+    add(
+        "app_permission",
+        "Grant or revoke a runtime permission for a package (`pm grant` / `pm revoke`). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "package": {"type": "string"},
+                "permission": {"type": "string", "description": "e.g. android.permission.CAMERA or android.permission.ACCESS_FINE_LOCATION."},
+                "action": {"type": "string", "enum": ["grant", "revoke"]},
+            }),
+            &["package", "permission", "action"],
+        ),
+    );
+    add(
+        "app_foreground",
+        "The app currently in front: component and package. Returns JSON.",
+        schema(json!({ "avd": p_avd() }), &[]),
+    );
+    add(
+        "open_url",
+        "Open a URL or deep link with an ACTION_VIEW intent (`am start -d <url>`, optionally limited to a package), then answer with the screen.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "url": {"type": "string", "description": "URL or deep link, e.g. https://example.com or myapp://settings."},
+                "package": {"type": "string", "description": "Optional package to handle the intent (-p)."},
+                "after": p_after(),
+                "settle_ms": p_settle(),
+            }),
+            &["url"],
+        ),
+    );
+
+    // --- more input gestures and checks
+    add(
+        "double_tap",
+        "Double-tap an element or point. Answers with the next screen.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "target": p_target("double-tap"),
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "after": p_after(),
+                "settle_ms": p_settle(),
+            }),
+            &[],
+        ),
+    );
+    add(
+        "drag",
+        "Press, hold and drag from one point or element to another (uses input motionevent; falls back to a long swipe). `from` and `to` are \"x,y\" pixels or targets (@eN / id: / text). Answers with the next screen.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "from": {"type": "string", "description": "\"x,y\" or a target to press."},
+                "to": {"type": "string", "description": "\"x,y\" or a target to drop on."},
+                "hold_ms": {"type": "integer", "description": "How long to hold before dragging (default 600)."},
+                "duration_ms": {"type": "integer", "description": "Drag duration (default 400)."},
+                "after": p_after(),
+                "settle_ms": p_settle(),
+            }),
+            &["from", "to"],
+        ),
+    );
+    add(
+        "scroll_to",
+        "Scroll until a target is visible (direction down/up/left/right, max_scrolls default 8). Returns PASS with the screen, or FAIL with the last screen. It does not tap the target.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "target": p_target("scroll into view"),
+                "direction": {"type": "string", "enum": ["down", "up", "left", "right"]},
+                "amount": {"type": "number", "description": "Fraction of the screen per scroll, 0.1-0.8 (default 0.5)."},
+                "max_scrolls": {"type": "integer", "description": "Maximum scrolls (default 8, max 30)."},
+            }),
+            &["target"],
+        ),
+    );
+    add(
+        "fill",
+        "Fill a form in one call: for each field it finds the target (text/id/@eN), taps it, optionally clears it, types the text and can press Enter; finally optionally taps a submit target. Stops at the first field that fails and says which. Answers with the lines plus the next screen.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "fields": {
+                    "type": "array",
+                    "description": "Fields to fill in order.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "description": "Field target: label/placeholder text, id:..., or @eN."},
+                            "text": {"type": "string", "description": "Text to type (ASCII)."},
+                            "clear": {"type": "boolean", "description": "Clear the field first (default true)."},
+                            "submit": {"type": "boolean", "description": "Press Enter right after this field (default false)."}
+                        },
+                        "required": ["target", "text"]
+                    }
+                },
+                "submit": {"type": "string", "description": "Optional target to tap after filling all fields (e.g. \"Sign in\")."},
+                "submit_enter": {"type": "boolean", "description": "Press Enter after filling all fields (default false)."},
+                "after": p_after(),
+                "settle_ms": p_settle(),
+            }),
+            &["fields"],
+        ),
+    );
+    add(
+        "wait_idle",
+        "Wait until two consecutive snapshots are identical (animations and loading finished). Returns PASS with the stable screen, or FAIL with the last screen. Default timeout 8 s.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "timeout_s": {"type": "number", "description": "Timeout in seconds (default 8, max 60)."},
+            }),
+            &[],
+        ),
+    );
+
+    // --- logs, recording and escape hatches
+    add(
+        "crashes",
+        "Read logcat and return crash and ANR blocks (FATAL EXCEPTION, ANR in, Fatal signal, process died) with their stack traces. Returns text.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "package": {"type": "string", "description": "Optional package to restrict to its pid."},
+                "lines": {"type": "integer", "description": "Trailing logcat lines to scan (default 400)."},
+                "clear": {"type": "boolean", "description": "Clear the log buffer first (default false)."},
+            }),
+            &[],
+        ),
+    );
+    add(
+        "screen_record",
+        "Record the screen with `adb shell screenrecord` for N seconds (1-180) and save the MP4 locally. Blocks until done. Returns JSON with the saved path.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "seconds": {"type": "integer", "description": "Recording length in seconds (default 5)."},
+                "path": {"type": "string", "description": "Local MP4 path (default: system temp dir)."},
+            }),
+            &[],
+        ),
+    );
+    add(
+        "shell",
+        "Run a raw `adb shell` command on the running emulator and return its output. An escape hatch for things the dedicated tools do not cover (e.g. \"dumpsys meminfo com.example.app\", \"pm list features\"). Prefer dedicated tools when one exists.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "command": {"type": "string", "description": "Command line to run in the device shell (no newlines)."},
+            }),
+            &["command"],
+        ),
+    );
+
+    // --- environment setup (end-to-end provisioning)
+    add(
+        "env_check",
+        "Check whether this machine can run Android emulators: SDK root and tools (sdkmanager/avdmanager/adb/emulator), Java, /dev/kvm, curl, unzip, free disk, host ABI, installed images, AVD count and the suggested next step (bootstrap_sdk, install_runtime, install_image, create_avd or ready). Returns JSON.",
+        schema(json!({}), &[]),
+    );
+    add(
+        "sdk_bootstrap",
+        "Install Google's Android SDK command-line tools into the SDK root (default: $ANDROID_HOME, $ANDROID_SDK_ROOT or ~/Android/Sdk) by downloading the official zip from dl.google.com and unpacking it into cmdline-tools/latest. Needs curl and unzip. Returns JSON.",
+        schema(
+            json!({ "root": {"type": "string", "description": "Optional SDK root folder (default: the standard SDK location)."} }),
+            &[],
+        ),
+    );
+    add(
+        "sdk_licenses",
+        "Accept all pending Android SDK licenses with `sdkmanager --licenses` (installs already accept licenses automatically). Returns JSON.",
+        schema(json!({}), &[]),
+    );
+    add(
+        "quickstart",
+        "Full end-to-end setup in one call: install the SDK command-line tools if missing, install the emulator, platform-tools and a system image with sdkmanager (licenses accepted), create an AVD with a matching phone device profile (default Pixel_8_API_36) and boot it headless. Idempotent: already-installed pieces and an existing AVD are reused. Blocks while downloading (first run downloads ~1.5 GB and can take minutes). Returns JSON with the setup log, AVD info, serial and boot time.",
+        schema(
+            json!({
+                "name": {"type": "string", "description": "AVD name to create or reuse (default Pixel_8_API_36)."},
+                "image": {"type": "string", "description": "System image package path (default: best installed Google APIs image for this host, else system-images;android-36;google_apis;<host abi>)."},
+                "device": {"type": "string", "description": "Device profile id from device_profiles (default: pixel_8 when available)."},
+                "ram_mb": {"type": "integer", "description": "RAM in MB for a new AVD (default 2048)."},
+                "cores": {"type": "integer", "description": "CPU cores for a new AVD (default 2)."},
+                "disk_gb": {"type": "integer", "description": "Internal storage in GB for a new AVD (default 8)."},
+                "start": {"type": "boolean", "description": "Boot the AVD when setup finishes (default true)."},
+                "headless": {"type": "boolean", "description": "Boot without a window (default true)."},
+                "timeout_s": {"type": "integer", "description": "Boot timeout in seconds (default 240)."},
+                "root": {"type": "string", "description": "Optional SDK root to install into (default: the standard SDK location)."},
+            }),
+            &[],
+        ),
+    );
+
     tools
 }
 
@@ -581,8 +982,28 @@ pub fn required_args(name: &str) -> Option<&'static [&'static str]> {
         "scroll" => &["direction"],
         "type_text" => &["text"],
         "key" => &["key"],
-        "wait_for" | "expect" => &["target"],
+        "wait_for" | "expect" | "scroll_to" => &["target"],
         "batch" => &["steps"],
+        "avd_clone" => &["name", "new_name"],
+        "avd_snapshots" => &["name"],
+        "snapshot_save" | "snapshot_load" => &["snapshot"],
+        "snapshot_delete" => &["name", "snapshot"],
+        "sdk_uninstall" => &["package"],
+        "device_rotate" => &["rotation"],
+        "device_ui_mode" => &["night"],
+        "device_font_scale" => &["scale"],
+        "device_animations" => &["enabled"],
+        "device_power" => &["action"],
+        "device_location" => &["lat", "lon"],
+        "emulator_console" | "shell" => &["command"],
+        "app_state" | "app_clear_data" => &["package"],
+        "app_permission" => &["package", "permission", "action"],
+        "open_url" => &["url"],
+        "drag" => &["from", "to"],
+        "fill" => &["fields"],
+        "device_info" | "app_foreground" | "double_tap" | "wait_idle" | "screen_record"
+        | "crashes" => &[],
+        "env_check" | "sdk_bootstrap" | "sdk_licenses" | "quickstart" => &[],
         _ => return None,
     })
 }
@@ -845,6 +1266,65 @@ fn package_json(p: &packages::Package) -> Value {
 }
 
 // ---------------------------------------------------------------- dispatch
+
+fn parse_xy(value: &str) -> Option<(i32, i32)> {
+    let (x, y) = value.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Swipe points for one `scroll` step: `direction` is the content direction (`down` reveals
+/// content further down, i.e. the finger swipes up).
+fn scroll_points(
+    width: u32,
+    height: u32,
+    direction: &str,
+    amount: f32,
+    at: Option<&str>,
+) -> Result<(i32, i32, i32, i32), String> {
+    let (fw, fh) = (width as f32, height as f32);
+    let (cx, cy) = match at {
+        Some(point) => {
+            let (x, y) = parse_xy(point).ok_or("at must be \"x,y\" in pixels")?;
+            (x as f32, y as f32)
+        }
+        None => (fw / 2.0, fh / 2.0),
+    };
+    let horizontal = fw * amount.clamp(0.05, 0.8) / 2.0;
+    let vertical = fh * amount.clamp(0.05, 0.8) / 2.0;
+    let (x1, y1, x2, y2) = match direction {
+        "down" => (cx, cy + vertical, cx, cy - vertical),
+        "up" => (cx, cy - vertical, cx, cy + vertical),
+        "left" => (cx + horizontal, cy, cx - horizontal, cy),
+        "right" => (cx - horizontal, cy, cx + horizontal, cy),
+        other => {
+            return Err(format!(
+                "unknown scroll direction \"{other}\" (use down, up, left, right)"
+            ));
+        }
+    };
+    Ok((
+        x1.round() as i32,
+        y1.round() as i32,
+        x2.round() as i32,
+        y2.round() as i32,
+    ))
+}
+
+/// A drag endpoint: `"x,y"` coordinates, or a target resolved against a fresh snapshot.
+fn resolve_flex_point(
+    host: &mut Host,
+    sdk: &Sdk,
+    avd: &str,
+    serial: &str,
+    value: &str,
+) -> Result<(i32, i32), String> {
+    if let Some(point) = parse_xy(value) {
+        return Ok(point);
+    }
+    let snap = host.snapshot_for(sdk, avd, serial)?;
+    let index = device::match_target(&snap.nodes, value)?;
+    Ok(snap.nodes[index].center)
+}
 
 pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, String> {
     let args = if args.is_null() { &json!({}) } else { args };
@@ -1259,10 +1739,16 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 Some((w, h)) => format!("Screenshot saved to {} ({w}x{h})", saved.display()),
                 None => format!("Screenshot saved to {}", saved.display()),
             };
-            Ok(Outcome::with_json(
+            let mut outcome = Outcome::with_json(
                 text,
                 json!({ "schema": 1, "path": saved.display().to_string(), "width": screen.map(|s| s.0), "height": screen.map(|s| s.1) }),
-            ))
+            );
+            if opt_bool(args, "inline", false)
+                && let Ok(bytes) = std::fs::read(&saved)
+            {
+                outcome = outcome.with_image("image/png", base64_encode(&bytes));
+            }
+            Ok(outcome)
         }
         "tap" => {
             let (sdk, avd, serial) = resolve_device(host, args)?;
@@ -1317,40 +1803,9 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 .unwrap_or(0.5)
                 .clamp(0.05, 0.95) as f32;
             let (w, h) = device::screen_size(&sdk, &serial)?;
-            let (fw, fh) = (w as f32, h as f32);
-            let (cx, cy) = match arg_str(args, "at") {
-                Some(point) => {
-                    let (x, y) = point
-                        .split_once(',')
-                        .ok_or("at must be \"x,y\" in pixels")?;
-                    (
-                        x.trim()
-                            .parse::<f32>()
-                            .map_err(|_| "at x is not a number")?,
-                        y.trim()
-                            .parse::<f32>()
-                            .map_err(|_| "at y is not a number")?,
-                    )
-                }
-                None => (fw / 2.0, fh / 2.0),
-            };
-            let horizontal = fw * amount.clamp(0.05, 0.8) / 2.0;
-            let vertical = fh * amount.clamp(0.05, 0.8) / 2.0;
-            let (x1, y1, x2, y2) = match direction.as_str() {
-                "down" => (cx, cy + vertical, cx, cy - vertical),
-                "up" => (cx, cy - vertical, cx, cy + vertical),
-                "left" => (cx + horizontal, cy, cx - horizontal, cy),
-                "right" => (cx - horizontal, cy, cx + horizontal, cy),
-                other => {
-                    return Err(format!(
-                        "unknown scroll direction \"{other}\" (use down, up, left, right)"
-                    ));
-                }
-            };
+            let (x1, y1, x2, y2) = scroll_points(w, h, &direction, amount, arg_str(args, "at"))?;
             let duration = opt_u64(args, "duration_ms", 300).clamp(10, 20_000);
-            device::input_swipe(
-                &sdk, &serial, x1 as i32, y1 as i32, x2 as i32, y2 as i32, duration,
-            )?;
+            device::input_swipe(&sdk, &serial, x1, y1, x2, y2, duration)?;
             finish_action(
                 host,
                 &sdk,
@@ -1409,12 +1864,16 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
             let (sdk, avd, serial) = resolve_device(host, args)?;
             let key = req_str(args, "key")?;
             device::input_key(&sdk, &serial, &key)?;
+            let detail = match device::key_chord(&key) {
+                Some(codes) => format!("combination {}", codes.join("+")),
+                None => format!("keycode {}", device::keycode_for(&key)),
+            };
             finish_action(
                 host,
                 &sdk,
                 &avd,
                 &serial,
-                &format!("Pressed \"{key}\" (keycode {})", device::keycode_for(&key)),
+                &format!("Pressed \"{key}\" ({detail})"),
                 args,
             )
         }
@@ -1428,6 +1887,585 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 .clamp(0.0, 30.0);
             std::thread::sleep(Duration::from_secs_f64(seconds));
             Ok(Outcome::text(format!("Waited {seconds}s")))
+        }
+        "avd_clone" => {
+            let sdk = host.sdk()?;
+            let name = req_str(args, "name")?;
+            let new_name = req_str(args, "new_name")?;
+            let cloned = avd::clone_avd(&sdk, &name, &new_name)?;
+            let running = device::running_emulators(&sdk);
+            Ok(Outcome::json(json!({
+                "schema": 1,
+                "cloned": avd_json(&sdk, &cloned, &running),
+                "message": format!("Cloned \"{name}\" into \"{new_name}\" (fresh data partition)."),
+            })))
+        }
+        "avd_snapshots" => {
+            let sdk = host.sdk()?;
+            let name = req_str(args, "name")?;
+            let snaps = avd::avd_snapshots(&sdk, &name)?;
+            Ok(Outcome::json(json!({
+                "schema": 1, "avd": name, "count": snaps.len(), "snapshots": snaps,
+            })))
+        }
+        "snapshot_save" | "snapshot_load" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let snapshot = req_str(args, "snapshot")?;
+            if snapshot.starts_with('.')
+                || !snapshot
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err("snapshot name may only use letters, digits, '_', '-' and '.'".into());
+            }
+            let verb = if name == "snapshot_save" {
+                "save"
+            } else {
+                "load"
+            };
+            let out = device::emu_command(
+                &sdk,
+                &serial,
+                &[
+                    "avd".into(),
+                    "snapshot".into(),
+                    verb.into(),
+                    snapshot.clone(),
+                ],
+            )?;
+            if verb == "load" {
+                host.last.remove(&avd);
+                // Loading a snapshot restarts the guest and briefly detaches adb; wait for it.
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(20) {
+                    if device::serial_for_avd(&sdk, &avd).is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                if device::serial_for_avd(&sdk, &avd).is_none() {
+                    return Err(format!(
+                        "snapshot \"{snapshot}\" load was sent, but {avd} did not come back to adb within 20s; check avd_status or restart the emulator"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let past = if verb == "save" { "saved" } else { "loaded" };
+            let text = format!(
+                "Snapshot \"{snapshot}\" {past} on {avd}{}",
+                if out.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", out.trim())
+                }
+            );
+            Ok(Outcome::with_json(
+                text,
+                json!({ "schema": 1, "avd": avd, "snapshot": snapshot, "action": verb, "output": out }),
+            ))
+        }
+        "snapshot_delete" => {
+            let sdk = host.sdk()?;
+            let name = req_str(args, "name")?;
+            let snapshot = req_str(args, "snapshot")?;
+            avd::delete_snapshot(&sdk, &name, &snapshot)?;
+            Ok(Outcome::json(
+                json!({ "schema": 1, "avd": name, "deleted": snapshot }),
+            ))
+        }
+        "sdk_uninstall" => {
+            let sdk = host.sdk()?;
+            let package = req_str(args, "package")?;
+            let output = packages::uninstall_package(&sdk, &package)?;
+            Ok(Outcome::with_json(
+                format!("Uninstalled {package}"),
+                json!({ "schema": 1, "uninstalled": package, "output": output }),
+            ))
+        }
+        "device_info" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let info = device::system_info(&sdk, &serial)?;
+            let mut value = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("schema".into(), json!(1));
+                object.insert("serial".into(), json!(serial));
+                object.insert("screen".into(), json!([info.width, info.height]));
+            }
+            Ok(Outcome::json(value))
+        }
+        "device_rotate" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let raw = args
+                .get("rotation")
+                .ok_or("missing required argument \"rotation\"")?;
+            let rotation = match raw {
+                Value::Number(n) => n.as_u64().unwrap_or(99) as u32,
+                Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                    "portrait" | "0" => 0,
+                    "landscape" | "90" | "1" => 1,
+                    "2" | "180" | "upside_down" | "upside-down" => 2,
+                    "270" | "3" => 3,
+                    other => {
+                        return Err(format!(
+                            "unknown rotation \"{other}\" (use 0-3, portrait or landscape)"
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(
+                        "rotation must be a number 0-3 or \"portrait\"/\"landscape\"".into(),
+                    );
+                }
+            };
+            device::set_rotation(&sdk, &serial, rotation)?;
+            Ok(Outcome::json(json!({ "schema": 1, "rotation": rotation })))
+        }
+        "device_ui_mode" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let night = req_str(args, "night")?;
+            device::set_night_mode(&sdk, &serial, &night)?;
+            Ok(Outcome::json(json!({ "schema": 1, "night": night })))
+        }
+        "device_font_scale" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let scale = args
+                .get("scale")
+                .and_then(Value::as_f64)
+                .ok_or("missing required argument \"scale\"")?;
+            device::set_font_scale(&sdk, &serial, scale as f32)?;
+            Ok(Outcome::json(json!({ "schema": 1, "scale": scale })))
+        }
+        "device_animations" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("missing required argument \"enabled\" (boolean)")?;
+            device::set_animations(&sdk, &serial, enabled)?;
+            Ok(Outcome::json(
+                json!({ "schema": 1, "animations_enabled": enabled }),
+            ))
+        }
+        "device_power" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let action = req_str(args, "action")?;
+            match action.as_str() {
+                "wake" => device::wake_device(&sdk, &serial, false)?,
+                "unlock" => device::wake_device(&sdk, &serial, true)?,
+                "sleep" => device::sleep_device(&sdk, &serial)?,
+                other => {
+                    return Err(format!(
+                        "unknown action \"{other}\" (use wake, sleep, unlock)"
+                    ));
+                }
+            }
+            Ok(Outcome::json(json!({ "schema": 1, "action": action })))
+        }
+        "device_location" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let lat = args
+                .get("lat")
+                .and_then(Value::as_f64)
+                .ok_or("missing required argument \"lat\"")?;
+            let lon = args
+                .get("lon")
+                .and_then(Value::as_f64)
+                .ok_or("missing required argument \"lon\"")?;
+            let output = device::set_location(&sdk, &serial, lat, lon)?;
+            Ok(Outcome::with_json(
+                format!("Location set to ({lat}, {lon})"),
+                json!({ "schema": 1, "latitude": lat, "longitude": lon, "output": output }),
+            ))
+        }
+        "emulator_console" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let command = req_str(args, "command")?;
+            let parts: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+            let out = device::emu_command(&sdk, &serial, &parts)?;
+            Ok(Outcome::text(if out.trim().is_empty() {
+                "(no output)".to_string()
+            } else {
+                out
+            }))
+        }
+        "app_state" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let package = req_str(args, "package")?;
+            let info = device::app_state(&sdk, &serial, &package)?;
+            let mut value = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("schema".into(), json!(1));
+            }
+            Ok(Outcome::json(value))
+        }
+        "app_clear_data" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let package = req_str(args, "package")?;
+            let message = device::clear_app_data(&sdk, &serial, &package)?;
+            Ok(Outcome::with_json(
+                message,
+                json!({ "schema": 1, "package": package, "cleared": true }),
+            ))
+        }
+        "app_permission" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let package = req_str(args, "package")?;
+            let permission = req_str(args, "permission")?;
+            let action = req_str(args, "action")?;
+            let grant = match action.as_str() {
+                "grant" => true,
+                "revoke" => false,
+                other => return Err(format!("unknown action \"{other}\" (use grant or revoke)")),
+            };
+            device::set_app_permission(&sdk, &serial, &package, &permission, grant)?;
+            Ok(Outcome::json(
+                json!({ "schema": 1, "package": package, "permission": permission, "action": action }),
+            ))
+        }
+        "app_foreground" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let component = device::foreground_component(&sdk, &serial);
+            let package = component
+                .as_deref()
+                .and_then(|c| c.split('/').next())
+                .map(str::to_string);
+            Ok(Outcome::json(
+                json!({ "schema": 1, "component": component, "package": package }),
+            ))
+        }
+        "open_url" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let url = req_str(args, "url")?;
+            let package = arg_str(args, "package").map(str::to_string);
+            device::open_url(&sdk, &serial, &url, package.as_deref())?;
+            finish_action(
+                host,
+                &sdk,
+                &avd,
+                &serial,
+                &format!(
+                    "Opened {url}{}",
+                    package.map(|p| format!(" in {p}")).unwrap_or_default()
+                ),
+                args,
+            )
+        }
+        "double_tap" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let (x, y, what) = resolve_point(host, &sdk, &avd, &serial, args)?;
+            device::input_double_tap(&sdk, &serial, x, y)?;
+            finish_action(
+                host,
+                &sdk,
+                &avd,
+                &serial,
+                &format!("Double-tapped {what} at ({x},{y})"),
+                args,
+            )
+        }
+        "drag" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let from = req_str(args, "from")?;
+            let to = req_str(args, "to")?;
+            let (x1, y1) = resolve_flex_point(host, &sdk, &avd, &serial, &from)?;
+            let (x2, y2) = resolve_flex_point(host, &sdk, &avd, &serial, &to)?;
+            let hold = opt_u64(args, "hold_ms", 600).clamp(80, 5000);
+            let duration = opt_u64(args, "duration_ms", 400).clamp(100, 8000);
+            device::input_drag(&sdk, &serial, x1, y1, x2, y2, hold, duration)?;
+            finish_action(
+                host,
+                &sdk,
+                &avd,
+                &serial,
+                &format!("Dragged ({x1},{y1}) → ({x2},{y2}) (hold {hold} ms, {duration} ms)"),
+                args,
+            )
+        }
+        "scroll_to" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let target = req_str(args, "target")?;
+            let direction = arg_str(args, "direction").unwrap_or("down").to_string();
+            let amount = args
+                .get("amount")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.5)
+                .clamp(0.05, 0.9) as f32;
+            let max_scrolls = opt_u64(args, "max_scrolls", 8).clamp(1, 30) as usize;
+            let mut last_screen = String::new();
+            for attempt in 0..=max_scrolls {
+                let snap = host.snapshot_for(&sdk, &avd, &serial)?;
+                if let Ok(index) = device::match_target(&snap.nodes, &target) {
+                    let node = &snap.nodes[index];
+                    return Ok(Outcome::text(format!(
+                        "PASS: @e{} \"{}\" is on screen after {attempt} scroll(s)\n{}",
+                        node.ref_id, node.label, snap.text
+                    )));
+                }
+                last_screen = snap.text;
+                if attempt == max_scrolls {
+                    break;
+                }
+                let (width, height) = device::screen_size(&sdk, &serial)?;
+                let (x1, y1, x2, y2) = scroll_points(width, height, &direction, amount, None)?;
+                device::input_swipe(&sdk, &serial, x1, y1, x2, y2, 300)?;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(format!(
+                "FAIL: \"{target}\" not found after {max_scrolls} {direction} scroll(s)\n{last_screen}"
+            ))
+        }
+        "fill" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let fields = args
+                .get("fields")
+                .and_then(Value::as_array)
+                .ok_or("missing required argument \"fields\" (an array of {target, text})")?;
+            if fields.is_empty() {
+                return Err("fields is empty".into());
+            }
+            if fields.len() > 30 {
+                return Err("fill allows at most 30 fields".into());
+            }
+            let mut log: Vec<String> = Vec::new();
+            for (index, field) in fields.iter().enumerate() {
+                let target = field
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("field {}: missing \"target\"", index + 1))?;
+                let text = field.get("text").and_then(Value::as_str).ok_or_else(|| {
+                    format!("field {} (\"{target}\"): missing \"text\"", index + 1)
+                })?;
+                let clear = field.get("clear").and_then(Value::as_bool).unwrap_or(true);
+                let snap = host.snapshot_for(&sdk, &avd, &serial)?;
+                let node_index = device::match_target(&snap.nodes, target)
+                    .map_err(|e| format!("field {} (\"{target}\"): {e}", index + 1))?;
+                let node = &snap.nodes[node_index];
+                let (ref_id, label, x, y) = (
+                    node.ref_id,
+                    node.label.clone(),
+                    node.center.0,
+                    node.center.1,
+                );
+                device::input_tap(&sdk, &serial, x, y)?;
+                std::thread::sleep(Duration::from_millis(260));
+                if clear {
+                    device::input_clear(&sdk, &serial)?;
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                device::input_text(&sdk, &serial, text)?;
+                log.push(format!(
+                    "field {}: @e{} \"{}\" ← \"{}\"{}",
+                    index + 1,
+                    ref_id,
+                    label,
+                    text,
+                    if clear { " (cleared first)" } else { "" }
+                ));
+                if field
+                    .get("submit")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    std::thread::sleep(Duration::from_millis(150));
+                    device::input_key(&sdk, &serial, "enter")?;
+                    log.push("pressed Enter".into());
+                }
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            if opt_bool(args, "submit_enter", false) {
+                std::thread::sleep(Duration::from_millis(120));
+                device::input_key(&sdk, &serial, "enter")?;
+                log.push("pressed Enter".into());
+            }
+            if let Some(submit) = arg_str(args, "submit")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                let snap = host.snapshot_for(&sdk, &avd, &serial)?;
+                let node_index = device::match_target(&snap.nodes, submit)
+                    .map_err(|e| format!("submit target: {e}"))?;
+                let node = &snap.nodes[node_index];
+                device::input_tap(&sdk, &serial, node.center.0, node.center.1)?;
+                log.push(format!(
+                    "tapped submit @e{} \"{}\"",
+                    node.ref_id, node.label
+                ));
+            }
+            let action = format!("Filled {} field(s):\n{}", fields.len(), log.join("\n"));
+            finish_action(host, &sdk, &avd, &serial, &action, args)
+        }
+        "wait_idle" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let timeout = args
+                .get("timeout_s")
+                .and_then(Value::as_f64)
+                .unwrap_or(8.0)
+                .clamp(0.5, 60.0);
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs_f64(timeout);
+            let mut previous: Option<String> = None;
+            loop {
+                let snap = host.snapshot_for(&sdk, &avd, &serial)?;
+                if previous.as_deref() == Some(snap.text.as_str()) {
+                    return Ok(Outcome::text(format!(
+                        "PASS: screen stopped changing after {} ms\n{}",
+                        start.elapsed().as_millis(),
+                        snap.text
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "FAIL: screen was still changing after {:.1}s\n{}",
+                        start.elapsed().as_secs_f64(),
+                        snap.text
+                    ));
+                }
+                previous = Some(snap.text);
+            }
+        }
+        "crashes" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let lines = opt_u64(args, "lines", 400) as usize;
+            let package = arg_str(args, "package").map(str::to_string);
+            let log = device::logcat(
+                &sdk,
+                &serial,
+                package.as_deref(),
+                lines,
+                None,
+                opt_bool(args, "clear", false),
+            )?;
+            let blocks = device::extract_crashes(&log);
+            if blocks.is_empty() {
+                Ok(Outcome::text(format!(
+                    "No crashes or ANRs found in the last {lines} logcat lines."
+                )))
+            } else {
+                Ok(Outcome::text(format!(
+                    "Found {} crash/ANR block(s) in the last {lines} logcat lines:\n\n{}",
+                    blocks.len(),
+                    blocks.join("\n\n---\n\n")
+                )))
+            }
+        }
+        "screen_record" => {
+            let (sdk, avd, serial) = resolve_device(host, args)?;
+            let seconds = opt_u64(args, "seconds", 5).clamp(1, 180) as u32;
+            let path = match arg_str(args, "path").filter(|p| !p.trim().is_empty()) {
+                Some(p) => PathBuf::from(p),
+                None => std::env::temp_dir().join(format!("avd-{avd}-recording.mp4")),
+            };
+            let saved = device::record_screen(&sdk, &serial, seconds, &path)?;
+            let text = format!("Recorded {seconds}s to {}", saved.display());
+            Ok(Outcome::with_json(
+                text,
+                json!({ "schema": 1, "path": saved.display().to_string(), "seconds": seconds }),
+            ))
+        }
+        "shell" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let command = req_str(args, "command")?;
+            if command.contains('\n') || command.contains('\r') {
+                return Err("command may not contain newlines".into());
+            }
+            let output = device::adb_shell_line(&sdk, &serial, &command)?;
+            Ok(Outcome::text(if output.trim().is_empty() {
+                "(no output)".to_string()
+            } else {
+                truncate(&output, 16_000)
+            }))
+        }
+        "env_check" => {
+            let report = setup::environment_report();
+            let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("schema".into(), json!(1));
+            }
+            Ok(Outcome::json(value))
+        }
+        "sdk_bootstrap" => {
+            let root = arg_str(args, "root")
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(setup::default_sdk_root);
+            let mut tail: Vec<String> = Vec::new();
+            let mut on_line = |line: &str| {
+                if tail.last().map(String::as_str) != Some(line) {
+                    tail.push(line.to_string());
+                    if tail.len() > 30 {
+                        tail.remove(0);
+                    }
+                }
+            };
+            let message = setup::bootstrap_cmdline_tools(&root, None, &mut on_line)?;
+            host.sdk = Sdk::discover();
+            Ok(Outcome::with_json(
+                format!("{message} (SDK root: {})", root.display()),
+                json!({
+                    "schema": 1,
+                    "root": root.display().to_string(),
+                    "message": message,
+                    "output": tail,
+                }),
+            ))
+        }
+        "sdk_licenses" => {
+            let sdk = match host.sdk() {
+                Ok(sdk) => sdk,
+                Err(_) => Sdk::partial(&setup::default_sdk_root())
+                    .ok_or("no Android SDK command-line tools found; run sdk_bootstrap first")?,
+            };
+            let output = setup::accept_licenses(&sdk)?;
+            Ok(Outcome::with_json(
+                "All pending Android SDK licenses accepted.",
+                json!({ "schema": 1, "output": output }),
+            ))
+        }
+        "quickstart" => {
+            let request = setup::QuickSetup {
+                root: arg_str(args, "root")
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(PathBuf::from),
+                name: arg_str(args, "name").unwrap_or("").to_string(),
+                image: arg_str(args, "image").map(str::to_string),
+                device: arg_str(args, "device").map(str::to_string),
+                ram_mb: opt_u32(args, "ram_mb"),
+                cores: opt_u32(args, "cores"),
+                disk_gb: opt_u32(args, "disk_gb"),
+                start: opt_bool(args, "start", true),
+                headless: opt_bool(args, "headless", true),
+                boot_timeout_s: opt_u64(args, "timeout_s", 240),
+            };
+            let mut tail: Vec<String> = Vec::new();
+            let mut on_line = |line: &str| {
+                if tail.last().map(String::as_str) != Some(line) {
+                    tail.push(line.to_string());
+                    if tail.len() > 80 {
+                        tail.remove(0);
+                    }
+                }
+            };
+            let result = setup::quick_setup(&request, None, &mut on_line);
+            host.sdk = Sdk::discover();
+            match result {
+                Ok(resolved) => {
+                    host.last.remove(&resolved.avd.name);
+                    let mut value = serde_json::to_value(&resolved).map_err(|e| e.to_string())?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("schema".into(), json!(1));
+                        object.insert("tail".into(), json!(tail));
+                    }
+                    Ok(Outcome::json(value))
+                }
+                Err(error) => Err(format!(
+                    "quickstart failed: {error}\nSetup progress:\n{}",
+                    tail.join("\n")
+                )),
+            }
         }
         "batch" => dispatch_batch(host, args),
         other => Err(format!(
@@ -1602,7 +2640,7 @@ mod tests {
     fn tool_specs_are_well_formed() {
         let specs = tool_specs();
         assert!(
-            specs.len() >= 30,
+            specs.len() >= 60,
             "expected a full tool set, got {}",
             specs.len()
         );
@@ -1623,5 +2661,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn base64_encodes_with_padding() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
     }
 }

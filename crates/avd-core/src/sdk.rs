@@ -40,7 +40,7 @@ pub fn which(program: &str) -> Option<PathBuf> {
 
 /// `cmdline-tools/latest/bin/<tool>`, else the highest-numbered `cmdline-tools/*`, else
 /// the legacy `tools/bin/<tool>`.
-fn cmdline_tool(root: &Path, tool: &str) -> Option<PathBuf> {
+pub(crate) fn cmdline_tool(root: &Path, tool: &str) -> Option<PathBuf> {
     let latest = root.join("cmdline-tools/latest/bin").join(tool);
     if latest.is_file() {
         return Some(latest);
@@ -130,6 +130,26 @@ impl Sdk {
             emulator,
             avdmanager: cmdline_tool(root, "avdmanager"),
             sdkmanager: cmdline_tool(root, "sdkmanager"),
+            adb: adb.is_file().then_some(adb).or_else(|| which("adb")),
+            avd_home: auto_avd_home(),
+        })
+    }
+
+    /// Build an `Sdk` for `root` even when the emulator itself is not installed yet (as long
+    /// as `root` has at least one SDK tool). Used while setting up a fresh SDK.
+    pub fn partial(root: &Path) -> Option<Sdk> {
+        let emulator = root.join("emulator/emulator");
+        let avdmanager = cmdline_tool(root, "avdmanager");
+        let sdkmanager = cmdline_tool(root, "sdkmanager");
+        let adb = root.join("platform-tools/adb");
+        if avdmanager.is_none() && sdkmanager.is_none() && !emulator.is_file() {
+            return None;
+        }
+        Some(Sdk {
+            root: root.to_path_buf(),
+            emulator,
+            avdmanager,
+            sdkmanager,
             adb: adb.is_file().then_some(adb).or_else(|| which("adb")),
             avd_home: auto_avd_home(),
         })
@@ -263,6 +283,24 @@ mod tests {
         let sdk = Sdk::from_root(&tmp).expect("emulator present");
         assert_eq!(sdk.emulator, tmp.join("emulator/emulator"));
         assert!(sdk.avdmanager.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn partial_sdk_exposes_cmdline_tools_before_the_emulator_exists() {
+        let tmp = env::temp_dir().join(format!("avd-core-partial-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(Sdk::partial(&tmp).is_none());
+        let sdkmanager = tmp.join("cmdline-tools/latest/bin/sdkmanager");
+        std::fs::create_dir_all(sdkmanager.parent().unwrap()).unwrap();
+        std::fs::write(&sdkmanager, b"x").unwrap();
+        assert!(
+            Sdk::from_root(&tmp).is_none(),
+            "strict discovery needs the emulator"
+        );
+        let partial = Sdk::partial(&tmp).expect("partial succeeds with sdkmanager present");
+        assert_eq!(partial.sdkmanager.as_deref(), Some(sdkmanager.as_path()));
+        assert!(!partial.emulator.is_file());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

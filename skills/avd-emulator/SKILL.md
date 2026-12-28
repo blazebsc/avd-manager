@@ -16,6 +16,30 @@ when several are running.
 
 Every tool's exact arguments are in `tools/list`; this file teaches the loop.
 
+## 0. First-time setup (new machine or missing SDK)
+
+```jsonc
+env_check {}                                    // JSON: SDK tools, Java, /dev/kvm, curl, unzip, disk, next_step
+sdk_bootstrap {"root": "/optional/sdk/root"}    // download Google's cmdline-tools (default $ANDROID_HOME or ~/Android/Sdk)
+sdk_licenses {}                                 // accept pending SDK licenses
+quickstart {}                                   // ONE CALL: bootstrap + emulator + platform-tools + image + AVD + boot
+```
+
+- `env_check {}` is read-only and tells you what is missing (`next_step`: `bootstrap_sdk`,
+  `install_runtime`, `install_image`, `create_avd` or `ready`) and whether `/dev/kvm` (hardware
+  acceleration), Java, `curl`, `unzip` and enough disk are available.
+- `quickstart` is the lazy path and is idempotent: `quickstart {"name": "Pixel_8_API_36",
+  "headless": true, "timeout_s": 240}` installs whatever is missing (first run downloads about
+  1.5 GB), creates the AVD from the `pixel_8` profile (or an existing AVD with that name) and boots
+  it. Optional arguments: `image` (sdkmanager image path), `device`, `ram_mb`, `cores`, `disk_gb`,
+  `start: false` (set up without booting), `root` (non-default SDK folder). It blocks for the
+  downloads and the boot; the result has `schema`, `avd`, `created`, `started`, `serial`,
+  `boot_ms`, `image`, `root` and the `log`/`tail` lines.
+- Needs Java 17+ on `PATH`; `sdk_bootstrap` needs `curl` and `unzip`. Without KVM the emulator
+  still runs but is very slow — say so if `env_check.kvm` is false.
+- Already have an SDK? Skip to section 1; use `sdk_install` for extra packages and `sdk_uninstall`
+  to remove them.
+
 ## 1. Get an emulator
 
 Tools that manage AVDs return JSON (with `"schema": 1`). Typical start:
@@ -44,6 +68,11 @@ avd_start {"name": "qa", "headless": true}                // waits for boot by d
   `stop: true`); `avd_edit {"name": "qa", "ram_mb": 4096, "cores": 4, "disk_gb": 16}`.
 - `avd_status {"avd": "qa"}` gives running/serial/booted/foreground/screen `[w,h]`. With no
   arguments it lists all running emulators and adb devices.
+- `avd_clone {"name": "qa", "new_name": "qa2"}` copies the configuration into a fresh AVD (no user
+  data or snapshots); `avd_snapshots {"name": "qa"}` lists saved snapshots; while running,
+  `snapshot_save {"snapshot": "clean"}` and `snapshot_load {"snapshot": "clean"}` freeze/restore the
+  device state; `snapshot_delete {"name": "qa", "snapshot": "clean"}` removes one (AVD stopped).
+- `sdk_uninstall {"package": "system-images;android-34;..."}` removes an SDK package.
 - `sdk_status {}` reports SDK root, tool paths, AVD home and host ABI (`x86_64` or `arm64-v8a`).
   Only system images matching the host ABI can boot with hardware acceleration.
 - SDK environment: `sdk_*` and `avd_*` management tools work without a running emulator. Device
@@ -64,6 +93,16 @@ app_uninstall {"package": "com.example.app"}
 
 `app_launch` resolves the launcher activity and waits with `am start -W`, then answers with the
 next screen (or the action line only with `after: "none"`).
+
+More app tools:
+
+- `app_state {"package": "com.example.app"}` — JSON: installed `version_name`/`version_code`,
+  `running`/`pid`, `foreground`.
+- `app_foreground {}` — JSON with the component and package in front.
+- `app_clear_data {"package": "..."}` — `pm clear` (fresh install state, stops the app).
+- `app_permission {"package": "...", "permission": "android.permission.CAMERA", "action": "grant"|"revoke"}`.
+- `open_url {"url": "myapp://settings", "package": "com.example.app"}` — ACTION_VIEW intent
+  (optional package), answers with the next screen.
 
 ## 3. The loop: snapshot, act, read the answer
 
@@ -98,6 +137,16 @@ device Pixel_10 · 1080x2424 · com.android.settings/.Settings
     (case-insensitive), preferring tappable/editable elements.
   - or pass numeric pixel coordinates as `x` and `y` (with no `target`).
   If nothing matches, the error lists visible labels.
+- **More gestures**: `double_tap {"target": "item"}`; `drag {"from": "row title", "to": "x,y"}`
+  (press, hold 600 ms, move, release; `hold_ms`/`duration_ms`); `scroll_to {"target": "Battery"}`
+  scrolls down (or `direction` up/left/right) until the target is visible — it does not tap it, so
+  follow with `tap {"target": "Battery"}`. `fill` types a whole form in one call:
+  `fill {"fields": [{"target": "Email", "text": "me@example.com"}, {"target": "Password", "text": "secret"}], "submit": "Sign In"}` —
+  each field is tapped, cleared (`clear: false` keeps its text) and typed; `submit` optionally taps
+  a final target, `submit_enter: true` presses Enter. It stops at the first failing field and names
+  it plus the visible labels.
+- **Key chords**: `key {"key": "ctrl+a"}`, `shift+tab`, `alt+back` run `input keycombination`
+  (API 31+); single names like `back`/`home`/`enter` work everywhere.
 - **Typing**: `type_text {"text": "me@example.com"}` types into the focused field; add
   `"target": "Email"` to tap a field first, `"clear": true` to empty it (select all + delete; needs
   API 31+ for `input keycombination`), `"submit": true` to press Enter (IME action) afterwards.
@@ -125,6 +174,8 @@ expect {"target": "Error", "gone": true}
 wait {"seconds": 2}                                // let something load between steps (max 30)
 ```
 
+- `wait_idle {}` polls snapshots until two in a row are identical — use it after launching an app
+  or opening a heavy screen instead of `wait {"seconds": 2}` (default timeout 8 s).
 - `wait_for` polls a fresh snapshot every ~350 ms until the target matches (or is absent with
   `gone: true`) and at least `timeout_s` (default 10) elapses, then returns `FAIL (isError)` with
   the screen as it was. `expect` is the same check with timeout 0 unless `timeout_s` is given.
@@ -141,8 +192,10 @@ wait {"seconds": 2}                                // let something load between
 `snapshot` reads accessibility nodes. WebViews, games, video surfaces, custom canvases and some
 Flutter/Compose elements may show few or no nodes — if a snapshot is empty or thin, take
 `screenshot {"path": "/tmp/screen.png"}` (default path: system temp dir `avd-<name>-screen.png`).
-It returns the saved path. Look at layout, colours, images or rendering there; use snapshot for
-everything else.
+It returns the saved path. Add `"inline": true` to also get the PNG as image content in the MCP
+result (for vision-capable clients). Look at layout, colours, images or rendering there; use
+snapshot for everything else. `screen_record {"seconds": 5}` records an MP4 with `screenrecord`
+(blocking) and returns its local path.
 
 ## 6. Logs
 
@@ -151,6 +204,9 @@ logcat {}                                          // last 100 lines of the ring
 logcat {"package": "com.example.app", "lines": 300, "filter": "FATAL EXCEPTION"}
 logcat {"package": "com.example.app", "clear": true}   // clear buffer before reproducing
 ```
+
+`crashes {"lines": 400}` scans logcat and returns the crash/ANR blocks (FATAL EXCEPTION, ANR in,
+Fatal signal, process died) with their stack traces, or says none were found.
 
 When `package` is given, logcat is restricted to the app's current pid (`pidof`). `filter` keeps
 only lines containing the text (case-insensitive). Crash traces look like:
@@ -162,6 +218,25 @@ followed by `at com.example.app...` frames. `ANR in com.example.app` marks a han
 `push_file {"local": "/tmp/seed.db", "remote": "/sdcard/Download/seed.db"}` and
 `pull_file {"remote": "/sdcard/Download/report.txt", "local": "/tmp/report.txt"}`.
 
+## 7b. Device info, settings and escape hatches
+
+```jsonc
+device_info {}                                             // JSON: model, Android/SDK, ABI, screen, density, rotation, battery
+device_rotate {"rotation": "landscape"}                    // 0-3, portrait, landscape
+device_ui_mode {"night": "yes"}                            // yes (dark) / no (light) / auto
+device_font_scale {"scale": 1.3}                           // 0.5-3.0
+device_animations {"enabled": false}                       // off = faster, steadier UI automation
+device_power {"action": "unlock"}                          // wake / sleep / unlock (no PIN/pattern)
+device_location {"lat": -16.92, "lon": 145.77}             // emulator GPS fix
+emulator_console {"command": "power capacity 50"}          // any `adb emu` console command (network delay/speed, sms send, gsm call, ...)
+shell {"command": "dumpsys meminfo com.example.app"}       // raw `adb shell` escape hatch
+```
+
+`emulator_console` examples: `power capacity 30`, `power status charging`, `network delay gprs`,
+`network speed edge`, `network status`, `avd snapshot list`, `geo fix <lon> <lat>`,
+`sms send 5551234 "hello"`, `gsm call 5551234`. Both `emulator_console` and `shell` return text;
+prefer the dedicated tools when one exists.
+
 ## 8. MCP setup
 
 - **OpenCode** (`~/.config/opencode/opencode.json`):
@@ -171,8 +246,11 @@ followed by `at com.example.app...` frames. `ANR in com.example.app` marks a han
 - Install this skill for agents: `avd-mcp skill install` (writes to `~/.config/opencode/skills`,
   `~/.claude/skills` and `~/.agents/skills`; `--scope project` for `./.opencode`, `./.claude`,
   `./.agents`; `--dir DIR` for one folder). `avd-mcp skill` prints it.
-- Ready-made prompts (`prompts/list`): `qa_audit`, `crash_triage`, `explore_flow`.
-- Resources: `avd://devices` (JSON list) and `avd://device/{avd}/snapshot` (text screen).
+- Setup tools: `env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart` (see section 0).
+- Ready-made prompts (`prompts/list`): `qa_audit`, `crash_triage`, `explore_flow`, `smoke_test`
+  (`app`, optional `apk`), `form_test` (optional `fields`).
+- Resources: `avd://devices` (JSON list), `avd://device/{avd}/snapshot` (text screen),
+  `avd://device/{avd}/info` (JSON device info), `avd://device/{avd}/screenshot` (PNG blob).
 - Shell fallback: `avd-mcp call avd_list '{}'`, `avd-mcp call snapshot '{"avd":"qa"}'`.
 
 ## Gotchas

@@ -109,8 +109,8 @@ fn tools_list_exposes_the_full_tool_set() {
     let response = client.request(2, "tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().expect("tools array");
     assert!(
-        tools.len() >= 30,
-        "expected at least 30 tools, got {}",
+        tools.len() >= 60,
+        "expected at least 60 tools, got {}",
         tools.len()
     );
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -130,6 +130,31 @@ fn tools_list_exposes_the_full_tool_set() {
         "batch",
         "screenshot",
         "logcat",
+        "fill",
+        "scroll_to",
+        "drag",
+        "double_tap",
+        "wait_idle",
+        "device_info",
+        "device_rotate",
+        "device_power",
+        "emulator_console",
+        "app_state",
+        "avd_clone",
+        "avd_snapshots",
+        "snapshot_save",
+        "snapshot_load",
+        "snapshot_delete",
+        "sdk_uninstall",
+        "screen_record",
+        "crashes",
+        "shell",
+        "open_url",
+        "app_permission",
+        "env_check",
+        "sdk_bootstrap",
+        "sdk_licenses",
+        "quickstart",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -282,12 +307,16 @@ fn prompts_are_listed_and_rendered_with_arguments() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 3);
-    assert!(
-        names.contains(&"qa_audit")
-            && names.contains(&"crash_triage")
-            && names.contains(&"explore_flow")
-    );
+    assert_eq!(names.len(), 5);
+    for expected in [
+        "qa_audit",
+        "crash_triage",
+        "explore_flow",
+        "smoke_test",
+        "form_test",
+    ] {
+        assert!(names.contains(&expected), "missing prompt {expected}");
+    }
 
     let got = client.request(
         3,
@@ -313,6 +342,23 @@ fn prompts_are_listed_and_rendered_with_arguments() {
     assert_eq!(missing["error"]["code"], -32602);
     let unknown = client.request(5, "prompts/get", json!({ "name": "nope", "arguments": {} }));
     assert_eq!(unknown["error"]["code"], -32602);
+
+    let smoke = client.request(
+        6,
+        "prompts/get",
+        json!({ "name": "smoke_test", "arguments": { "app": "com.example.demo" } }),
+    );
+    let message = smoke["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("com.example.demo"));
+    assert!(message.contains("crashes") && message.contains("app_launch"));
+    let missing = client.request(
+        7,
+        "prompts/get",
+        json!({ "name": "smoke_test", "arguments": {} }),
+    );
+    assert_eq!(missing["error"]["code"], -32602);
 }
 
 #[test]
@@ -325,11 +371,16 @@ fn resources_and_templates_are_exposed_and_unknown_uris_fail_cleanly() {
 
     let templates = client.request(3, "resources/templates/list", json!({}));
     let templates = templates["result"]["resourceTemplates"].as_array().unwrap();
-    assert!(
-        templates
-            .iter()
-            .any(|t| t["uriTemplate"] == "avd://device/{avd}/snapshot")
-    );
+    for expected in [
+        "avd://device/{avd}/snapshot",
+        "avd://device/{avd}/info",
+        "avd://device/{avd}/screenshot",
+    ] {
+        assert!(
+            templates.iter().any(|t| t["uriTemplate"] == expected),
+            "missing template {expected}"
+        );
+    }
 
     let unknown = client.request(4, "resources/read", json!({ "uri": "avd://nope" }));
     assert_eq!(unknown["error"]["code"], -32002);

@@ -10,12 +10,18 @@ use crate::tools::{self, Host};
 const INSTRUCTIONS: &str = "\
 AVD Manager controls Android Virtual Devices and drives running emulators through adb.
 Read the screen with `snapshot` (elements with stable @eN refs, text, ids and pixel tap points) \
-instead of taking screenshots; act with tap/long_press/scroll/type_text/key using a ref, \
-id:<resource-id> or visible text, and read the next screen the action returns. \
+instead of taking screenshots; act with tap/long_press/double_tap/drag/swipe/scroll/type_text/key \
+using a ref, id:<resource-id> or visible text, and read the next screen the action returns. \
+`fill` types a whole form, `scroll_to` scrolls a target into view, `wait_for`/`expect`/`wait_idle` \
+check UI state instead of guessing, and `batch` runs several tools in one call. \
 Typical start: avd_list -> avd_start {name, headless:true} -> snapshot -> tap ... \
 If no emulator exists yet: system_images -> sdk_install (if needed) -> avd_create -> avd_start. \
-The `batch` tool runs several tools in one call. The full guide is the skill `avd-emulator` \
-(`avd-mcp skill` prints it).";
+Beyond UI: app_install/app_launch/app_state/logcat/crashes, device_info and settings \
+(device_rotate, device_ui_mode, device_font_scale, device_animations, device_power, \
+device_location), snapshots (avd_snapshots/snapshot_save/snapshot_load/snapshot_delete), \
+avd_clone, sdk_list_packages/sdk_install/sdk_uninstall, screen_record, screenshot (inline=true \
+returns the image), emulator_console and shell escape hatches. \
+The full guide is the skill `avd-emulator` (`avd-mcp skill` prints it).";
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -32,10 +38,11 @@ fn call_tool(host: &mut Host, params: &Value) -> RpcResult {
     }
     Ok(match tools::dispatch(host, name, &args) {
         Ok(outcome) => {
-            let mut result = json!({
-                "content": [{ "type": "text", "text": outcome.text }],
-                "isError": false
-            });
+            let mut content = vec![json!({ "type": "text", "text": outcome.text })];
+            if let Some((mime, data)) = outcome.image {
+                content.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+            }
+            let mut result = json!({ "content": content, "isError": false });
             if let Some(structured) = outcome.json {
                 result["structuredContent"] = structured;
             }
@@ -66,6 +73,18 @@ fn resource_templates() -> Value {
             "name": "Device screen",
             "description": "The current screen of a running AVD as text with @eN element refs.",
             "mimeType": "text/plain"
+        },
+        {
+            "uriTemplate": "avd://device/{avd}/info",
+            "name": "Device info",
+            "description": "Hardware, OS, screen, rotation and battery info for a running AVD (JSON).",
+            "mimeType": "application/json"
+        },
+        {
+            "uriTemplate": "avd://device/{avd}/screenshot",
+            "name": "Device screenshot",
+            "description": "A PNG screenshot of a running AVD.",
+            "mimeType": "image/png"
         }
     ])
 }
@@ -79,6 +98,31 @@ fn read_resource(host: &mut Host, params: &Value) -> RpcResult {
             Ok(outcome) => Ok(json!({
                 "contents": [{ "uri": uri, "mimeType": "application/json", "text": outcome.text }]
             })),
+            Err(error) => Err((-32002, error)),
+        };
+    }
+    let info_uri = uri
+        .strip_prefix("avd://device/")
+        .and_then(|rest| rest.strip_suffix("/info"));
+    if let Some(avd) = info_uri.filter(|name| !name.is_empty() && !name.contains('/')) {
+        return match tools::dispatch(host, "device_info", &json!({ "avd": avd })) {
+            Ok(outcome) => Ok(json!({
+                "contents": [{ "uri": uri, "mimeType": "application/json", "text": outcome.text }]
+            })),
+            Err(error) => Err((-32002, error)),
+        };
+    }
+    let screenshot_uri = uri
+        .strip_prefix("avd://device/")
+        .and_then(|rest| rest.strip_suffix("/screenshot"));
+    if let Some(avd) = screenshot_uri.filter(|name| !name.is_empty() && !name.contains('/')) {
+        return match tools::dispatch(host, "screenshot", &json!({ "avd": avd, "inline": true })) {
+            Ok(outcome) => match outcome.image {
+                Some((mime, data)) => Ok(json!({
+                    "contents": [{ "uri": uri, "mimeType": mime, "blob": data }]
+                })),
+                None => Err((-32002, "screenshot produced no image".into())),
+            },
             Err(error) => Err((-32002, error)),
         };
     }
@@ -120,6 +164,23 @@ fn prompts() -> Value {
             "arguments": [
                 { "name": "avd", "description": "AVD to use (optional).", "required": false },
                 { "name": "goal", "description": "What the flow should accomplish, e.g. 'sign in and open settings'.", "required": true }
+            ]
+        },
+        {
+            "name": "smoke_test",
+            "description": "Install (optional), launch and smoke-test an app: foreground check, screenshots, logcat crash check and a pass/fail report.",
+            "arguments": [
+                { "name": "avd", "description": "AVD to use (optional).", "required": false },
+                { "name": "app", "description": "Package name or package/activity to launch.", "required": true },
+                { "name": "apk", "description": "Optional local APK path to install first.", "required": false }
+            ]
+        },
+        {
+            "name": "form_test",
+            "description": "Test a form: fill fields, submit, verify validation errors and the success state.",
+            "arguments": [
+                { "name": "avd", "description": "AVD to use (optional).", "required": false },
+                { "name": "fields", "description": "Comma-separated field labels to fill, e.g. 'Email, Password'.", "required": false }
             ]
         }
     ])
@@ -181,6 +242,39 @@ fn prompt_text(name: &str, args: &Value) -> Result<Value, (i64, String)> {
                  3. When typing into a field, type_text with target=<field>, clear=true where needed, and submit=true for the final field. Use wait_for/expect for loading states instead of sleeping blindly.\n\
                  4. If something fails, try one recovery (back, dismiss dialog) and note it; check logcat if the app misbehaves.\n\
                  5. Report the flow as numbered steps: the tool call (with target), what appeared on screen, and any dead ends or bugs found. Finish with a ready-to-run batch definition (steps=[...]) that replays the successful path."
+            )
+        }
+        "smoke_test" => {
+            let app = arg_text(args, "app").ok_or((
+                -32602,
+                "smoke_test requires the \"app\" argument".to_string(),
+            ))?;
+            let apk = arg_text(args, "apk");
+            let install = match &apk {
+                Some(apk) => format!("Install the build with app_install (apk=\"{apk}\"), then "),
+                None => "First check app_state that the package is installed (app_install if you have an APK), then ".into(),
+            };
+            format!(
+                "Smoke-test `{app}` on the Android emulator using only the avd-mcp tools.{avd_hint}\n\n\
+                 1. avd_status to find the running emulator (avd_list + avd_start headless=true if none is running).\n\
+                 2. {install}clear the log with logcat (clear=true) and launch with app_launch (app=\"{app}\"); read the screen the launch returns.\n\
+                 3. app_foreground to confirm the app's package is in front. wait_idle to let the first screen settle; snapshot or screenshot (inline=true) to inspect it.\n\
+                 4. Walk the first key interaction or two (tap a primary button, open a tab) and check the screen each returns.\n\
+                 5. crashes (lines=400) and logcat package=\"{app}\" filter=\"FATAL\" to confirm there is no crash or ANR.\n\
+                 6. Report PASS or FAIL with: foreground component, screens seen (snapshot headers), errors found, and the relevant log lines. Do not delete or wipe the AVD."
+            )
+        }
+        "form_test" => {
+            let fields = arg_text(args, "fields")
+                .map(|f| format!("The fields to fill (in order): {f}."))
+                .unwrap_or_else(|| "Identify the form's fields from snapshot first.".into());
+            format!(
+                "Test the form currently on screen using only the avd-mcp tools.{avd_hint}\n\n\
+                 1. snapshot to read the form. {fields}\n\
+                 2. Test validation first: use fill with empty or clearly invalid values (or clear a required field), tap submit, and expect/wait_for the error text.\n\
+                 3. Then fill the real values with one fill call (fields=[{{target, text, clear:true}}, ...], submit=\"<button target>\"); read the returned screen.\n\
+                 4. If a field fails, the fill error names the field and visible labels — correct the target. Use type_text/click if a custom control is not a normal EditText.\n\
+                 5. Confirm the success state with expect or wait_for and check logcat for errors. Report the values used, validation messages seen, the final screen, and any bug found (with steps)."
             )
         }
         other => return Err((-32602, format!("unknown prompt \"{other}\""))),

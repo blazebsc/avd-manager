@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::device;
 use crate::sdk::Sdk;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Avd {
     /// AVD name (the `.ini` file stem); what `-avd` / `-n` take.
     pub name: String,
@@ -453,10 +453,258 @@ pub fn stop_avd(sdk: &Sdk, name: &str) -> Result<String, String> {
     Ok(serial)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SnapshotInfo {
+    pub name: String,
+    pub bytes: u64,
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            total += if p.is_dir() {
+                dir_size(&p)
+            } else {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+        }
+    }
+    total
+}
+
+/// Clone an AVD's configuration into a new AVD: copies `config.ini` and the other small files
+/// but leaves out user data, caches, snapshots and lock files, so the clone starts fresh.
+pub fn clone_avd(sdk: &Sdk, name: &str, new_name: &str) -> Result<Avd, String> {
+    validate_name(new_name)?;
+    if name == new_name {
+        return Err("the new name is the same as the old name".into());
+    }
+    let source_dir = avd_dir(sdk, name)?;
+    if sdk.avd_home.join(format!("{new_name}.ini")).exists() {
+        return Err(format!("an AVD named \"{new_name}\" already exists"));
+    }
+    let new_dir = sdk.avd_home.join(format!("{new_name}.avd"));
+    if new_dir.exists() {
+        return Err(format!("{} already exists", new_dir.display()));
+    }
+    let clean_up = |new_dir: &Path, ini: &Path| {
+        let _ = std::fs::remove_dir_all(new_dir);
+        let _ = std::fs::remove_file(ini);
+    };
+    let new_ini = sdk.avd_home.join(format!("{new_name}.ini"));
+    std::fs::create_dir_all(&new_dir)
+        .map_err(|e| format!("cannot create {}: {e}", new_dir.display()))?;
+    let skip = |file_name: &str| {
+        file_name == "snapshots"
+            || file_name == "hardware-qemu.ini"
+            || file_name == "hardware-qemu.ini.lock"
+            || file_name == "bootcompleted.ini"
+            || file_name == "modem_simulator"
+            || file_name.starts_with("userdata-qemu.img")
+            || file_name.starts_with("cache.img")
+            || file_name.starts_with("encryptionkey.img")
+            || file_name.ends_with(".lock")
+    };
+    let copy_result = (|| -> Result<(), String> {
+        for entry in std::fs::read_dir(&source_dir)
+            .map_err(|e| format!("cannot read {}: {e}", source_dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", source_dir.display()))?;
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if skip(&file_name) || entry.path().is_dir() {
+                continue;
+            }
+            std::fs::copy(entry.path(), new_dir.join(&file_name))
+                .map_err(|e| format!("cannot copy {file_name}: {e}"))?;
+        }
+        let source_config = read_ini(&source_dir.join("config.ini"));
+        let old_display = source_config
+            .get("avd.ini.displayname")
+            .cloned()
+            .or_else(|| source_config.get("AvdId").cloned())
+            .unwrap_or_else(|| name.to_string());
+        let display = format!("{old_display} copy");
+        let config_path = new_dir.join("config.ini");
+        let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let patched = patch_ini(
+            &config_text,
+            &[("AvdId", new_name), ("avd.ini.displayname", &display)],
+        );
+        std::fs::write(&config_path, patched)
+            .map_err(|e| format!("cannot write config.ini: {e}"))?;
+
+        let source_ini = read_ini(&sdk.avd_home.join(format!("{name}.ini")));
+        let target = source_ini.get("target").map(String::as_str).unwrap_or("");
+        let ini_text = format!(
+            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{new_name}.avd\ntarget={target}\n",
+            new_dir.display()
+        );
+        std::fs::write(&new_ini, ini_text)
+            .map_err(|e| format!("cannot write {new_name}.ini: {e}"))?;
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
+        clean_up(&new_dir, &new_ini);
+        return Err(error);
+    }
+    Ok(avd_from_files(new_name, &new_dir))
+}
+
+/// Snapshots saved in an AVD's `snapshots/` folder (works while stopped; the folder is also
+/// present while running).
+pub fn avd_snapshots(sdk: &Sdk, name: &str) -> Result<Vec<SnapshotInfo>, String> {
+    let dir = avd_dir(sdk, name)?.join("snapshots");
+    let mut snapshots = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(snapshots);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let snap_name = entry.file_name().to_string_lossy().into_owned();
+        snapshots.push(SnapshotInfo {
+            name: snap_name,
+            bytes: dir_size(&path),
+        });
+    }
+    snapshots.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(snapshots)
+}
+
+/// Delete one snapshot folder from a stopped AVD.
+pub fn delete_snapshot(sdk: &Sdk, name: &str, snapshot: &str) -> Result<(), String> {
+    if snapshot.is_empty()
+        || snapshot.starts_with('.')
+        || !snapshot
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("invalid snapshot name".into());
+    }
+    if let Some(serial) = device::serial_for_avd(sdk, name) {
+        return Err(format!(
+            "AVD \"{name}\" is running on {serial}; stop it before deleting snapshots"
+        ));
+    }
+    let snapshots_dir = avd_dir(sdk, name)?.join("snapshots");
+    let target = snapshots_dir.join(snapshot);
+    if !target.is_dir() {
+        let existing: Vec<String> = avd_snapshots(sdk, name)?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        return Err(format!(
+            "snapshot \"{snapshot}\" not found (have: {})",
+            if existing.is_empty() {
+                "none".to_string()
+            } else {
+                existing.join(", ")
+            }
+        ));
+    }
+    std::fs::remove_dir_all(&target).map_err(|e| format!("cannot delete {}: {e}", target.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::env;
+
+    fn fake_sdk(home: &Path) -> Sdk {
+        std::fs::create_dir_all(home.join("emulator")).unwrap();
+        std::fs::write(home.join("emulator/emulator"), b"x").unwrap();
+        let mut sdk = Sdk::from_root(home).unwrap();
+        sdk.avd_home = home.to_path_buf();
+        sdk
+    }
+
+    #[test]
+    fn clones_configuration_without_user_data_or_snapshots() {
+        let tmp = env::temp_dir().join(format!("avd-core-clone-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sdk = fake_sdk(&tmp);
+        let src = tmp.join("Original.avd");
+        std::fs::create_dir_all(src.join("snapshots/default_boot")).unwrap();
+        std::fs::write(
+            tmp.join("Original.ini"),
+            format!(
+                "path={}\npath.rel=avd/Original.avd\ntarget=android-36\n",
+                src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("config.ini"),
+            "AvdId=Original\navd.ini.displayname=Original Phone\nhw.ramSize=2048\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("userdata-qemu.img"), b"huge user data").unwrap();
+        std::fs::write(src.join("cache.img"), b"cache").unwrap();
+        std::fs::write(src.join("hardware-qemu.ini"), b"generated").unwrap();
+        std::fs::write(src.join("AVD.conf"), b"misc").unwrap();
+        std::fs::write(src.join("snapshots/default_boot/ram.bin"), b"snap").unwrap();
+
+        let cloned = clone_avd(&sdk, "Original", "Copy_1").unwrap();
+        assert_eq!(cloned.name, "Copy_1");
+        assert_eq!(cloned.display_name, "Original Phone copy");
+        assert_eq!(cloned.ram_mb, 2048);
+        assert_eq!(cloned.api, ""); // config had no image.sysdir
+        let copy_dir = tmp.join("Copy_1.avd");
+        assert!(copy_dir.join("config.ini").is_file());
+        assert!(copy_dir.join("AVD.conf").is_file());
+        assert!(!copy_dir.join("userdata-qemu.img").exists());
+        assert!(!copy_dir.join("cache.img").exists());
+        assert!(!copy_dir.join("hardware-qemu.ini").exists());
+        assert!(!copy_dir.join("snapshots").exists());
+        let ini = std::fs::read_to_string(tmp.join("Copy_1.ini")).unwrap();
+        assert!(ini.contains(&format!("path={}", copy_dir.display())));
+        assert!(ini.contains("path.rel=avd/Copy_1.avd"));
+        assert!(ini.contains("target=android-36"));
+        let config = std::fs::read_to_string(copy_dir.join("config.ini")).unwrap();
+        assert!(config.contains("AvdId=Copy_1"));
+        assert!(config.contains("avd.ini.displayname=Original Phone copy"));
+
+        // Cloning onto an existing name fails, as does an invalid name.
+        assert!(clone_avd(&sdk, "Original", "Copy_1").is_err());
+        assert!(clone_avd(&sdk, "Original", "bad name").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lists_and_deletes_snapshots_from_a_stopped_avd() {
+        let tmp = env::temp_dir().join(format!("avd-core-snap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sdk = fake_sdk(&tmp);
+        let dir = tmp.join("Demo.avd");
+        std::fs::create_dir_all(dir.join("snapshots/quick")).unwrap();
+        std::fs::create_dir_all(dir.join("snapshots/default_boot")).unwrap();
+        std::fs::write(tmp.join("Demo.ini"), format!("path={}\n", dir.display())).unwrap();
+        std::fs::write(dir.join("config.ini"), "AvdId=Demo\n").unwrap();
+        std::fs::write(dir.join("snapshots/quick/ram.bin"), vec![0u8; 10]).unwrap();
+        std::fs::write(dir.join("snapshots/default_boot/ram.bin"), vec![0u8; 3]).unwrap();
+
+        let snaps = avd_snapshots(&sdk, "Demo").unwrap();
+        assert_eq!(
+            snaps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["default_boot", "quick"]
+        );
+        assert_eq!(snaps[0].bytes, 3);
+        assert_eq!(snaps[1].bytes, 10);
+
+        delete_snapshot(&sdk, "Demo", "quick").unwrap();
+        assert!(!dir.join("snapshots/quick").exists());
+        let error = delete_snapshot(&sdk, "Demo", "quick").unwrap_err();
+        assert!(
+            error.contains("not found") && error.contains("default_boot"),
+            "{error}"
+        );
+        assert!(delete_snapshot(&sdk, "Demo", "../config.ini").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn parse_ini_handles_comments_blanks_and_values_with_equals() {
