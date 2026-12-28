@@ -1709,6 +1709,31 @@ pub fn record_screen(
     Ok(absolute)
 }
 
+/// Capture a full bug report with `adb bugreport <file>` (blocks until the device finishes;
+/// can take a while). Returns the absolute path of the zip.
+pub fn bug_report(
+    sdk: &Sdk,
+    serial: &str,
+    local_path: &Path,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(parent) = local_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let _ = std::fs::remove_file(local_path);
+    let path_text = local_path.to_string_lossy().into_owned();
+    sdk.run(sdk.adb()?, &["-s", serial, "bugreport", &path_text])?;
+    if !local_path.is_file() {
+        return Err(format!(
+            "bugreport did not produce {}",
+            local_path.display()
+        ));
+    }
+    Ok(std::fs::canonicalize(local_path).unwrap_or_else(|_| local_path.to_path_buf()))
+}
+
 /// Pull the crash / ANR blocks out of a logcat dump.
 pub fn extract_crashes(logcat_text: &str) -> Vec<String> {
     let lines: Vec<&str> = logcat_text.lines().collect();

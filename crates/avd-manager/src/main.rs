@@ -31,6 +31,8 @@ pub struct Data {
     pub adb: Vec<device::AdbDeviceInfo>,
     /// Devices advertising Wireless debugging on the local network (adb mDNS).
     pub mdns: Vec<device::MdnsService>,
+    /// Names of running emulators that finished booting (sys.boot_completed=1).
+    pub booted: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +128,18 @@ impl ActionRequest {
         }
     }
 
+    fn name(&self) -> String {
+        match self {
+            ActionRequest::Create { name, .. }
+            | ActionRequest::Update { name, .. }
+            | ActionRequest::Delete { name }
+            | ActionRequest::Wipe { name }
+            | ActionRequest::Start { name, .. }
+            | ActionRequest::Stop { name } => name.clone(),
+            ActionRequest::Disconnect { serial } => serial.clone(),
+        }
+    }
+
     fn run(self) -> Result<String, String> {
         let sdk = Sdk::discover().ok_or_else(|| view::SDK_MISSING.to_string())?;
         match self {
@@ -173,7 +187,7 @@ impl ActionRequest {
                     &name,
                     &LaunchOptions {
                         cold,
-                        headless: false,
+                        headless: true,
                         extra: Vec::new(),
                     },
                 )?;
@@ -197,6 +211,7 @@ impl ActionRequest {
 
 pub struct ActionDone {
     pub kind: ActionKind,
+    pub name: String,
     pub result: Result<String, String>,
 }
 
@@ -251,9 +266,135 @@ pub enum ControlCmd {
         enter: bool,
     },
     Rotate,
+    RotateLeft,
     Screenshot {
         path: PathBuf,
     },
+    /// Raw emulator console arguments (`adb emu ...`).
+    Console(Vec<String>),
+    UiMode(String),
+    FontScale(f32),
+    Animations(bool),
+    SnapshotSave(String),
+    SnapshotLoad(String),
+    Record {
+        seconds: u32,
+        path: PathBuf,
+    },
+    BugReport {
+        path: PathBuf,
+    },
+}
+
+/// Tabs of the Extended Controls dialog (the Android Studio emulator menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtTab {
+    Displays,
+    Cellular,
+    Battery,
+    Camera,
+    Location,
+    Phone,
+    DirectionalPad,
+    Microphone,
+    Fingerprint,
+    VirtualSensors,
+    BugReport,
+    Snapshots,
+    Record,
+    Settings,
+    Help,
+}
+
+impl ExtTab {
+    pub const ALL: &'static [ExtTab] = &[
+        ExtTab::Displays,
+        ExtTab::Cellular,
+        ExtTab::Battery,
+        ExtTab::Camera,
+        ExtTab::Location,
+        ExtTab::Phone,
+        ExtTab::DirectionalPad,
+        ExtTab::Microphone,
+        ExtTab::Fingerprint,
+        ExtTab::VirtualSensors,
+        ExtTab::BugReport,
+        ExtTab::Snapshots,
+        ExtTab::Record,
+        ExtTab::Settings,
+        ExtTab::Help,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtTab::Displays => "Displays",
+            ExtTab::Cellular => "Cellular",
+            ExtTab::Battery => "Battery",
+            ExtTab::Camera => "Camera",
+            ExtTab::Location => "Location",
+            ExtTab::Phone => "Phone",
+            ExtTab::DirectionalPad => "Directional pad",
+            ExtTab::Microphone => "Microphone",
+            ExtTab::Fingerprint => "Fingerprint",
+            ExtTab::VirtualSensors => "Virtual sensors",
+            ExtTab::BugReport => "Bug report",
+            ExtTab::Snapshots => "Snapshots",
+            ExtTab::Record => "Record and Playback",
+            ExtTab::Settings => "Settings",
+            ExtTab::Help => "Help",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ExtTab::Displays => "displays",
+            ExtTab::Cellular => "cellular",
+            ExtTab::Battery => "battery",
+            ExtTab::Camera => "camera",
+            ExtTab::Location => "location",
+            ExtTab::Phone => "phone",
+            ExtTab::DirectionalPad => "dpad",
+            ExtTab::Microphone => "microphone",
+            ExtTab::Fingerprint => "fingerprint",
+            ExtTab::VirtualSensors => "sensors",
+            ExtTab::BugReport => "bugreport",
+            ExtTab::Snapshots => "snapshots",
+            ExtTab::Record => "record",
+            ExtTab::Settings => "settings",
+            ExtTab::Help => "help",
+        }
+    }
+}
+
+/// State of the Extended Controls dialog.
+pub struct ExtControls {
+    pub tab: ExtTab,
+    pub latency: TextEdit,
+    pub battery_level: TextEdit,
+    pub latitude: TextEdit,
+    pub longitude: TextEdit,
+    pub phone_number: TextEdit,
+    pub sms_text: TextEdit,
+    pub snapshot_name: TextEdit,
+    pub record_seconds: TextEdit,
+    pub font_scale: TextEdit,
+}
+
+impl Default for ExtControls {
+    fn default() -> ExtControls {
+        ExtControls {
+            tab: ExtTab::Displays,
+            latency: TextEdit::new("0"),
+            battery_level: TextEdit::new("55"),
+            latitude: TextEdit::new("-16.92"),
+            longitude: TextEdit::new("145.77"),
+            phone_number: TextEdit::new("5551234"),
+            sms_text: TextEdit::new("Hello from AVD Manager"),
+            snapshot_name: TextEdit::new("quick"),
+            record_seconds: TextEdit::new("10"),
+            font_scale: TextEdit::new("1.0"),
+        }
+    }
 }
 
 /// Wireless debugging pairing / connecting form.
@@ -282,6 +423,8 @@ pub struct Control {
     /// Height in points the capture worker should compose the preview at.
     pub target_height: Arc<AtomicU32>,
     pub error: Option<String>,
+    /// Consecutive refreshes where a framed device was missing from adb.
+    pub missed: u8,
     pub text: TextEdit,
 }
 
@@ -310,6 +453,12 @@ pub struct State {
     pub env_loader: Latest<setup::EnvReport>,
 
     pub control: Option<Control>,
+    /// The Extended Controls dialog, when open on the control page.
+    pub ext: Option<ExtControls>,
+    /// AVDs we asked to start and have not seen finish booting yet: (name, when requested).
+    pub starting: Vec<(String, std::time::Instant)>,
+    /// AVD to open the control page for once it finishes booting.
+    pub pending_control: Option<String>,
 
     pub pair: Option<PairForm>,
     pub pair_action: Latest<Result<String, String>>,
@@ -341,6 +490,30 @@ pub struct State {
     pub install: Option<InstallJob>,
 }
 
+impl State {
+    fn mark_starting(&mut self, name: &str) {
+        if !self.starting.iter().any(|(existing, _)| existing == name) {
+            self.starting
+                .push((name.to_string(), std::time::Instant::now()));
+        }
+        self.pending_control = Some(name.to_string());
+    }
+
+    /// AVDs shown as "Starting": requested starts that are not booted yet, plus running emulators
+    /// that have not reported sys.boot_completed=1.
+    pub fn starting_avds(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.starting.iter().map(|(name, _)| name.clone()).collect();
+        if let Some(data) = &self.data {
+            for running in &data.running {
+                if !data.booted.contains(&running.avd) && !names.contains(&running.avd) {
+                    names.push(running.avd.clone());
+                }
+            }
+        }
+        names
+    }
+}
+
 impl Default for State {
     fn default() -> State {
         State {
@@ -352,6 +525,9 @@ impl Default for State {
             env: None,
             env_loader: Latest::default(),
             control: None,
+            ext: None,
+            starting: Vec::new(),
+            pending_control: None,
             pair: None,
             pair_action: Latest::default(),
             setup_job: None,
@@ -386,6 +562,11 @@ fn load_data() -> Data {
         Some(sdk) => {
             let avds = avd::list_avds(&sdk.avd_home);
             let running = device::running_emulators(&sdk);
+            let booted: Vec<String> = running
+                .iter()
+                .filter(|emulator| device::is_booted(&sdk, &emulator.serial))
+                .map(|emulator| emulator.avd.clone())
+                .collect();
             let adb = device::adb_devices_long(&sdk).unwrap_or_default();
             let mdns = device::mdns_services(&sdk);
             Data {
@@ -394,6 +575,7 @@ fn load_data() -> Data {
                 running,
                 adb,
                 mdns,
+                booted,
             }
         }
         None => Data {
@@ -402,6 +584,7 @@ fn load_data() -> Data {
             running: Vec::new(),
             adb: Vec::new(),
             mdns: Vec::new(),
+            booted: Vec::new(),
         },
     }
 }
@@ -455,8 +638,13 @@ fn toast(s: &mut State, title: impl Into<String>, description: Option<String>, e
 
 fn request_action(s: &mut State, request: ActionRequest) {
     let kind = request.kind();
+    let name = request.name();
+    if kind == ActionKind::Start {
+        s.mark_starting(&name);
+    }
     s.action.request(request, move |request| ActionDone {
         kind,
+        name,
         result: request.run(),
     });
 }
@@ -635,12 +823,17 @@ pub fn open_control(s: &mut State, key: &str) {
                             }
                         }
                     }
-                    Err(error) => {
-                        let _ = tx.send(FrameMsg::Error(error));
-                        if let Some(wake) = &waker {
-                            wake();
+                    Err(_) => {
+                        // The emulator may still be booting or briefly detached (e.g. snapshot
+                        // load). Keep retrying until frames succeed or the control page closes;
+                        // the refresh poll reports a real disconnect when the device is gone.
+                        for _ in 0..5 {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
                         }
-                        break;
+                        continue;
                     }
                 }
                 // Rest briefly; an input command nudges the capture to start a fresh frame at once.
@@ -672,11 +865,17 @@ pub fn open_control(s: &mut State, key: &str) {
                 }
                 let mut notice: Option<(String, bool)> = None;
                 let mut capture_now = false;
+                let mut generic_input = false;
                 match &cmd {
-                    ControlCmd::Rotate => {
+                    ControlCmd::Rotate | ControlCmd::RotateLeft => {
+                        let delta: u32 = if matches!(cmd, ControlCmd::RotateLeft) {
+                            3
+                        } else {
+                            1
+                        };
                         let result = (|| -> Result<String, String> {
                             let info = device::system_info(&sdk, &serial)?;
-                            let next = (info.rotation + 1) % 4;
+                            let next = (info.rotation + delta) % 4;
                             device::set_rotation(&sdk, &serial, next)?;
                             let label = match next {
                                 0 => "portrait",
@@ -705,64 +904,182 @@ pub fn open_control(s: &mut State, key: &str) {
                             }
                         }
                     }
-                    _ => {
-                        let commands: Vec<String> = match &cmd {
-                            ControlCmd::Tap(x, y) => vec![format!("input tap {x} {y}")],
-                            ControlCmd::Key(key) => vec![device::input_key_command(key)],
-                            ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
-                                vec![format!("input swipe {x1} {y1} {x2} {y2} {ms}")]
-                            }
-                            ControlCmd::Type { text, enter } => {
-                                let mut lines = device::input_text_commands(text);
-                                if *enter {
-                                    lines.push("input keyevent 66".into());
-                                }
-                                lines
-                            }
-                            ControlCmd::Rotate | ControlCmd::Screenshot { .. } => Vec::new(),
-                        };
-                        let mut delivered = false;
-                        if session.is_none() {
-                            session = device::InputSession::start(&sdk, &serial).ok();
+                    ControlCmd::Console(args) => match device::emu_command(&sdk, &serial, args) {
+                        Ok(output) => {
+                            let text = output.trim();
+                            notice = Some((
+                                format!(
+                                    "Emulator console: {}",
+                                    if text.is_empty() { "OK" } else { text }
+                                ),
+                                false,
+                            ));
                         }
-                        if let Some(open) = session.as_mut() {
-                            let mut ok = true;
-                            for line in &commands {
-                                if open.run(line).is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            delivered = ok;
-                            if !ok {
-                                session = None;
-                            }
+                        Err(error) => {
+                            notice = Some((format!("Emulator console error: {error}"), true))
                         }
-                        if !delivered {
-                            // Fallback to one-shot adb calls when the persistent shell is unavailable.
-                            let result = match &cmd {
-                                ControlCmd::Tap(x, y) => device::input_tap(&sdk, &serial, *x, *y),
-                                ControlCmd::Key(key) => device::input_key(&sdk, &serial, key),
-                                ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
-                                    device::input_swipe(&sdk, &serial, *x1, *y1, *x2, *y2, *ms)
-                                }
-                                ControlCmd::Type { text, enter } => {
-                                    device::input_text(&sdk, &serial, text).and_then(|_| {
-                                        if *enter {
-                                            device::input_key(&sdk, &serial, "enter")
-                                        } else {
-                                            Ok(())
-                                        }
-                                    })
-                                }
-                                ControlCmd::Rotate | ControlCmd::Screenshot { .. } => Ok(()),
-                            };
-                            if let Err(error) = result {
-                                notice = Some((format!("Input failed: {error}"), true));
+                    },
+                    ControlCmd::UiMode(mode) => {
+                        match device::set_night_mode(&sdk, &serial, mode) {
+                            Ok(()) => notice = Some((format!("Night mode set to {mode}"), false)),
+                            Err(error) => {
+                                notice = Some((format!("Night mode failed: {error}"), true))
                             }
                         }
                         capture_now = true;
                     }
+                    ControlCmd::FontScale(scale) => {
+                        match device::set_font_scale(&sdk, &serial, *scale) {
+                            Ok(()) => notice = Some((format!("Font scale set to {scale}"), false)),
+                            Err(error) => {
+                                notice = Some((format!("Font scale failed: {error}"), true))
+                            }
+                        }
+                        capture_now = true;
+                    }
+                    ControlCmd::Animations(enabled) => {
+                        match device::set_animations(&sdk, &serial, *enabled) {
+                            Ok(()) => {
+                                notice = Some((
+                                    format!(
+                                        "Animations {}",
+                                        if *enabled { "enabled" } else { "disabled" }
+                                    ),
+                                    false,
+                                ))
+                            }
+                            Err(error) => {
+                                notice = Some((format!("Animations failed: {error}"), true))
+                            }
+                        }
+                    }
+                    ControlCmd::SnapshotSave(name) => {
+                        match device::emu_command(
+                            &sdk,
+                            &serial,
+                            &["avd".into(), "snapshot".into(), "save".into(), name.clone()],
+                        ) {
+                            Ok(_) => notice = Some((format!("Snapshot \"{name}\" saved"), false)),
+                            Err(error) => {
+                                notice = Some((format!("Snapshot save failed: {error}"), true))
+                            }
+                        }
+                        capture_now = true;
+                    }
+                    ControlCmd::SnapshotLoad(name) => {
+                        match device::emu_command(
+                            &sdk,
+                            &serial,
+                            &["avd".into(), "snapshot".into(), "load".into(), name.clone()],
+                        ) {
+                            Ok(_) => notice = Some((format!("Snapshot \"{name}\" loaded"), false)),
+                            Err(error) => {
+                                notice = Some((format!("Snapshot load failed: {error}"), true))
+                            }
+                        }
+                    }
+                    ControlCmd::Record { seconds, path } => {
+                        let tx = tx.clone();
+                        let waker = waker.clone();
+                        let sdk = sdk.clone();
+                        let serial = serial.clone();
+                        let seconds = *seconds;
+                        let path = path.clone();
+                        std::thread::spawn(move || {
+                            let (message, error) =
+                                match device::record_screen(&sdk, &serial, seconds, &path) {
+                                    Ok(saved) => {
+                                        (format!("Recording saved to {}", saved.display()), false)
+                                    }
+                                    Err(error) => (format!("Recording failed: {error}"), true),
+                                };
+                            let _ = tx.send(FrameMsg::Notice { message, error });
+                            if let Some(wake) = &waker {
+                                wake();
+                            }
+                        });
+                    }
+                    ControlCmd::BugReport { path } => {
+                        let tx = tx.clone();
+                        let waker = waker.clone();
+                        let sdk = sdk.clone();
+                        let serial = serial.clone();
+                        let path = path.clone();
+                        std::thread::spawn(move || {
+                            let (message, error) = match device::bug_report(&sdk, &serial, &path) {
+                                Ok(saved) => {
+                                    (format!("Bug report saved to {}", saved.display()), false)
+                                }
+                                Err(error) => (format!("Bug report failed: {error}"), true),
+                            };
+                            let _ = tx.send(FrameMsg::Notice { message, error });
+                            if let Some(wake) = &waker {
+                                wake();
+                            }
+                        });
+                    }
+                    ControlCmd::Tap(..)
+                    | ControlCmd::Key(_)
+                    | ControlCmd::Swipe { .. }
+                    | ControlCmd::Type { .. } => generic_input = true,
+                }
+                if generic_input {
+                    let commands: Vec<String> = match &cmd {
+                        ControlCmd::Tap(x, y) => vec![format!("input tap {x} {y}")],
+                        ControlCmd::Key(key) => vec![device::input_key_command(key)],
+                        ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
+                            vec![format!("input swipe {x1} {y1} {x2} {y2} {ms}")]
+                        }
+                        ControlCmd::Type { text, enter } => {
+                            let mut lines = device::input_text_commands(text);
+                            if *enter {
+                                lines.push("input keyevent 66".into());
+                            }
+                            lines
+                        }
+                        _ => Vec::new(),
+                    };
+                    let mut delivered = false;
+                    if session.is_none() {
+                        session = device::InputSession::start(&sdk, &serial).ok();
+                    }
+                    if let Some(open) = session.as_mut() {
+                        let mut ok = true;
+                        for line in &commands {
+                            if open.run(line).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        delivered = ok;
+                        if !ok {
+                            session = None;
+                        }
+                    }
+                    if !delivered {
+                        // Fallback to one-shot adb calls when the persistent shell is unavailable.
+                        let result = match &cmd {
+                            ControlCmd::Tap(x, y) => device::input_tap(&sdk, &serial, *x, *y),
+                            ControlCmd::Key(key) => device::input_key(&sdk, &serial, key),
+                            ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
+                                device::input_swipe(&sdk, &serial, *x1, *y1, *x2, *y2, *ms)
+                            }
+                            ControlCmd::Type { text, enter } => {
+                                device::input_text(&sdk, &serial, text).and_then(|_| {
+                                    if *enter {
+                                        device::input_key(&sdk, &serial, "enter")
+                                    } else {
+                                        Ok(())
+                                    }
+                                })
+                            }
+                            _ => Ok(()),
+                        };
+                        if let Err(error) = result {
+                            notice = Some((format!("Input failed: {error}"), true));
+                        }
+                    }
+                    capture_now = true;
                 }
                 if let Some((message, error)) = notice {
                     let _ = tx.send(FrameMsg::Notice { message, error });
@@ -795,6 +1112,7 @@ pub fn open_control(s: &mut State, key: &str) {
         frame_aspect: initial_aspect,
         target_height,
         error: None,
+        missed: 0,
         text: TextEdit::default(),
     });
 }
@@ -832,6 +1150,255 @@ pub fn control_screenshot(s: &mut State) {
         .collect();
     let path = std::env::temp_dir().join(format!("avd-{key}-screen.png"));
     control_command(s, ControlCmd::Screenshot { path });
+}
+
+pub fn control_rotate_left(s: &mut State) {
+    control_command(s, ControlCmd::RotateLeft);
+}
+
+// ---------------------------------------------------------------- Extended Controls actions
+
+pub fn open_ext(s: &mut State) {
+    if s.control.is_some() {
+        s.ext = Some(ExtControls::default());
+    }
+}
+
+pub fn close_ext(s: &mut State) {
+    s.ext = None;
+}
+
+fn ext_console(s: &mut State, args: &[&str]) {
+    control_command(
+        s,
+        ControlCmd::Console(args.iter().map(|arg| arg.to_string()).collect()),
+    );
+}
+
+pub fn ext_network_profile(s: &mut State, profile: &str) {
+    let speed = profile.to_ascii_lowercase();
+    let delay = if speed == "full" {
+        "none"
+    } else {
+        speed.as_str()
+    };
+    ext_console(s, &["network", "speed", speed.as_str()]);
+    ext_console(s, &["network", "delay", delay]);
+}
+
+pub fn ext_apply_latency(s: &mut State) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let Ok(ms) = ext.latency.text.trim().parse::<u32>() else {
+        toast(
+            s,
+            "Latency must be a whole number of milliseconds (0 to 60000)",
+            None,
+            true,
+        );
+        return;
+    };
+    if ms > 60_000 {
+        toast(s, "Latency must be at most 60000 ms", None, true);
+        return;
+    }
+    ext_console(s, &["network", "delay", &ms.to_string()]);
+}
+
+pub fn ext_apply_battery(s: &mut State) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let Ok(level) = ext.battery_level.text.trim().parse::<u32>() else {
+        toast(
+            s,
+            "Battery level must be a whole number from 0 to 100",
+            None,
+            true,
+        );
+        return;
+    };
+    if level > 100 {
+        toast(s, "Battery level must be from 0 to 100", None, true);
+        return;
+    }
+    ext_console(s, &["power", "capacity", &level.to_string()]);
+}
+
+pub fn ext_battery_charging(s: &mut State, charging: bool) {
+    ext_console(
+        s,
+        &[
+            "power",
+            "status",
+            if charging { "charging" } else { "discharging" },
+        ],
+    );
+}
+
+pub fn ext_apply_location(s: &mut State) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let (Ok(lat), Ok(lon)) = (
+        ext.latitude.text.trim().parse::<f64>(),
+        ext.longitude.text.trim().parse::<f64>(),
+    ) else {
+        toast(
+            s,
+            "Latitude and longitude must be decimal numbers",
+            None,
+            true,
+        );
+        return;
+    };
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        toast(
+            s,
+            "Latitude must be -90 to 90 and longitude -180 to 180",
+            None,
+            true,
+        );
+        return;
+    }
+    let lon_text = format!("{lon:.6}");
+    let lat_text = format!("{lat:.6}");
+    ext_console(s, &["geo", "fix", &lon_text, &lat_text]);
+}
+
+fn valid_phone(number: &str) -> bool {
+    !number.is_empty()
+        && !number.starts_with('-')
+        && number.chars().all(|c| c.is_ascii_digit() || c == '+')
+}
+
+pub fn ext_phone(s: &mut State, end: bool) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let number = ext.phone_number.text.trim().to_string();
+    if !valid_phone(&number) {
+        toast(
+            s,
+            "Phone number must be digits with an optional leading +",
+            None,
+            true,
+        );
+        return;
+    }
+    ext_console(
+        s,
+        &["gsm", if end { "cancel" } else { "call" }, number.as_str()],
+    );
+}
+
+pub fn ext_send_sms(s: &mut State) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let number = ext.phone_number.text.trim().to_string();
+    let text = ext.sms_text.text.trim().to_string();
+    if !valid_phone(&number) {
+        toast(
+            s,
+            "Phone number must be digits with an optional leading +",
+            None,
+            true,
+        );
+        return;
+    }
+    if text.is_empty() {
+        toast(s, "SMS text is empty", None, true);
+        return;
+    }
+    ext_console(s, &["sms", "send", number.as_str(), text.as_str()]);
+}
+
+pub fn ext_finger(s: &mut State, id: u32) {
+    ext_console(s, &["finger", "touch", &id.to_string()]);
+}
+
+pub fn ext_snapshot(s: &mut State, load: bool) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let name = ext.snapshot_name.text.trim().to_string();
+    if name.is_empty()
+        || name.starts_with('.')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        toast(
+            s,
+            "Snapshot name may only use letters, digits, '_', '-' and '.'",
+            None,
+            true,
+        );
+        return;
+    }
+    control_command(
+        s,
+        if load {
+            ControlCmd::SnapshotLoad(name)
+        } else {
+            ControlCmd::SnapshotSave(name)
+        },
+    );
+}
+
+fn file_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn ext_record(s: &mut State) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let Ok(seconds) = ext.record_seconds.text.trim().parse::<u32>() else {
+        toast(
+            s,
+            "Record seconds must be a whole number from 1 to 180",
+            None,
+            true,
+        );
+        return;
+    };
+    if !(1..=180).contains(&seconds) {
+        toast(s, "Record seconds must be from 1 to 180", None, true);
+        return;
+    }
+    let key = s
+        .control
+        .as_ref()
+        .map(|c| file_key(&c.avd))
+        .unwrap_or_default();
+    let path = std::env::temp_dir().join(format!("avd-{key}-recording.mp4"));
+    control_command(s, ControlCmd::Record { seconds, path });
+}
+
+pub fn ext_bug_report(s: &mut State) {
+    let Some(control) = &s.control else { return };
+    let key = file_key(&control.avd);
+    let path = std::env::temp_dir().join(format!("avd-{key}-bugreport.zip"));
+    control_command(s, ControlCmd::BugReport { path });
+}
+
+pub fn ext_ui_mode(s: &mut State, mode: &str) {
+    control_command(s, ControlCmd::UiMode(mode.to_string()));
+}
+
+pub fn ext_font_scale(s: &mut State) {
+    let Some(ext) = s.ext.as_ref() else { return };
+    let Ok(scale) = ext.font_scale.text.trim().parse::<f32>() else {
+        toast(s, "Font scale must be a number from 0.5 to 3.0", None, true);
+        return;
+    };
+    if !(0.5..=3.0).contains(&scale) {
+        toast(s, "Font scale must be from 0.5 to 3.0", None, true);
+        return;
+    }
+    control_command(s, ControlCmd::FontScale(scale));
+}
+
+pub fn ext_animations(s: &mut State, enabled: bool) {
+    control_command(s, ControlCmd::Animations(enabled));
 }
 
 pub fn control_key(s: &mut State, key: &str) {
@@ -912,7 +1479,7 @@ pub fn start_setup(s: &mut State) {
             cores: Some(2),
             disk_gb: Some(8),
             start: true,
-            headless: false,
+            headless: true,
             boot_timeout_s: 300,
         };
         let mut on_line = |line: &str| {
@@ -1315,9 +1882,35 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     .iter()
                     .any(|x| x.serial == control.serial && x.state == "device")
             });
-            if !still_connected && control.error.is_none() {
-                control.error = Some("The device disconnected".to_string());
-                control.stop.store(true, Ordering::Relaxed);
+            if still_connected {
+                control.missed = 0;
+            } else if control.frame.is_some() {
+                control.missed = control.missed.saturating_add(1);
+                if control.missed >= 2 && control.error.is_none() {
+                    control.error = Some("The device disconnected".to_string());
+                    control.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        // Forget finished starts and timed-out start requests.
+        let now = std::time::Instant::now();
+        let booted = s
+            .data
+            .as_ref()
+            .map(|d| d.booted.clone())
+            .unwrap_or_default();
+        s.starting.retain(|(name, since)| {
+            !booted.contains(name) && now.duration_since(*since) < Duration::from_secs(240)
+        });
+        // Open the control page once a requested start has finished booting.
+        if let Some(pending) = s.pending_control.clone() {
+            let ready = s
+                .data
+                .as_ref()
+                .is_some_and(|d| d.booted.iter().any(|name| name == &pending));
+            if ready {
+                s.pending_control = None;
+                open_control(s, &pending);
             }
         }
         changed = true;
@@ -1395,6 +1988,24 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     } else {
                         toast(s, "Something went wrong", Some(error), true);
                     }
+                }
+            },
+            ActionKind::Start => match done.result {
+                Ok(message) => {
+                    s.mark_starting(&done.name);
+                    toast(
+                        s,
+                        message,
+                        Some("The device view opens as soon as it finishes booting.".into()),
+                        false,
+                    );
+                }
+                Err(error) => {
+                    s.starting.retain(|(name, _)| name != &done.name);
+                    if s.pending_control.as_deref() == Some(done.name.as_str()) {
+                        s.pending_control = None;
+                    }
+                    toast(s, "Could not start the emulator", Some(error), true);
                 }
             },
             _ => match done.result {
@@ -1585,15 +2196,17 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.next_refresh = 0.0;
         s.env_loader.request((), |_| setup::environment_report());
         match result {
-            Ok(resolved) => toast(
-                s,
-                format!("Emulator ready: {}", resolved.avd.name),
-                Some(format!(
-                    "SDK: {} · The AVD is booting; open Control when it shows Running.",
-                    resolved.root
-                )),
-                false,
-            ),
+            Ok(resolved) => {
+                if resolved.started {
+                    s.pending_control = Some(resolved.avd.name.clone());
+                }
+                toast(
+                    s,
+                    format!("Emulator ready: {}", resolved.avd.name),
+                    Some(format!("SDK: {} · Opening the device view…", resolved.root)),
+                    false,
+                );
+            }
             Err(error) if error == "cancelled" => toast(s, "Setup cancelled", None, false),
             Err(error) => {
                 let description = if error.chars().count() > 260 {
@@ -1761,6 +2374,7 @@ pub fn demo_state() -> State {
             running,
             adb,
             mdns,
+            booted: vec!["Pixel_8_API_36".to_string()],
         }),
         ..State::default()
     }
@@ -2122,6 +2736,7 @@ fn scene_control(s: &mut State) {
         frame_aspect: aspect,
         target_height: Arc::new(AtomicU32::new(preview_h)),
         error: None,
+        missed: 0,
         text: TextEdit::new(""),
     });
 }
@@ -2192,6 +2807,16 @@ fn scene_setup_progress(s: &mut State) {
     });
 }
 
+fn scene_ext(s: &mut State) {
+    *s = demo_state();
+    // Reuse scene_control's framed preview, then open the Extended Controls dialog on Battery.
+    scene_control(s);
+    s.ext = Some(ExtControls {
+        tab: ExtTab::Cellular,
+        ..ExtControls::default()
+    });
+}
+
 fn scene_pair(s: &mut State) {
     *s = demo_state();
     s.pair = Some(PairForm {
@@ -2218,6 +2843,7 @@ pub const SCENES: &[Scene] = &[
     ("toast", scene_toast),
     ("control", scene_control),
     ("pair", scene_pair),
+    ("extended-controls", scene_ext),
 ];
 
 fn main() {

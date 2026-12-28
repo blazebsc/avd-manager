@@ -34,8 +34,10 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
 
 - Lists every AVD in `~/.android/avd` (or `$ANDROID_AVD_HOME`) with its image, API, ABI, RAM, cores,
   disk and device profile; running state refreshes every 2 seconds via `adb`.
-- **Start / Cold boot / Stop**: spawns `emulator -avd <name>` detached (`-no-snapshot-load` for a
-  cold boot); stops with `adb emu kill`.
+- **Start / Cold boot / Stop**: spawns `emulator -avd <name>` headless inside the app
+  (`-no-snapshot-load` for a cold boot), so no separate emulator window opens; stops with
+  `adb emu kill`. A booting AVD shows a **Starting** badge (with **Stop**, no duplicate Start);
+  when it reports `sys.boot_completed=1` the live device view opens automatically.
 - **New AVD**: pick a device profile (from `avdmanager list device`), an installed system image,
   RAM, cores and storage; creates the AVD with `avdmanager` and patches `config.ini`.
 - **Edit**: change RAM, CPU cores and internal storage in place.
@@ -46,9 +48,20 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   Pixel 10, Pixel Tablet, TV, Wear, ...) including the camera cutout and glass overlay; devices
   without a skin (physical phones) use a simple rounded bezel. The preview resizes with the window:
   it is as tall as the window allows and shrinks to fit narrow windows. Clicks on the bezel are
-  ignored and clicks on the screen map through the frame geometry to device pixels. Controls:
-  Rotate, Screenshot, Vol −, Vol +, Back, Home, Recents, Power, Enter, Delete, Tab, Esc, Scroll
-  up/down, and text or text + Enter. **Stop emulator** and **← Devices** are in the header.
+  ignored and clicks on the screen map through the frame geometry to device pixels. The top
+  toolbar mirrors the Android Studio emulator window: Power, Vol −, Vol +, Rotate L / Rotate R,
+  Back, Home, Recents, Screenshot and **More…**. The side panel adds Enter, Delete, Tab, Esc,
+  Scroll up/down, and text or text + Enter. **Stop emulator** (or **Disconnect** for a Wi-Fi
+  device) and **← Devices** are in the header.
+- **Extended Controls** (**More…** on the control toolbar, or the side panel) opens the Android
+  Studio emulator menu with the same tabs: Displays, Cellular (network profiles and custom
+  latency), Battery (level, charging), Camera, Location (latitude/longitude), Phone (call, end
+  call, SMS), Directional pad, Microphone, Fingerprint, Virtual sensors, Bug report, Snapshots
+  (list/save/load), Record and Playback (screenrecord MP4), Settings (dark mode, font scale,
+  animations) and Help. Actions go through the emulator console, `adb shell` or `adb`, and results
+  appear as notices or saved files in the system temp folder.
+
+![Extended Controls](docs/extended-controls.png)
 - **Low-latency input**: input commands are queued in order (no dropped taps) and sent through
   one persistent `adb shell` per device instead of starting adb for every tap; the capture worker
   is nudged to take a fresh frame as soon as input is sent. The preview still takes about a second

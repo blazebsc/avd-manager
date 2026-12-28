@@ -63,7 +63,10 @@ avd_start {"name": "qa", "headless": true}                // waits for boot by d
 - `avd_start` starts a **detached** emulator process and waits for `sys.boot_completed=1` (default
   timeout 180 s; cold boots on a fresh AVD can take 1-3 minutes). Options: `cold: true` (ignore
   snapshot), `headless: true` (no window, use this for agent work), `wipe: true` (wipe data first,
-  implies cold). Starting an AVD that is already running is an error.
+  implies cold). Starting an AVD that is already running is an error. The GUI starts emulators
+  headless too (`headless: true`) and opens its control page once boot completes, so no separate
+  emulator window appears. Agents can only tell a device is still booting with `avd_status`
+  (`booted: false`) or `avd_wait_boot`.
 - `avd_wait_boot {"name": "qa", "timeout_s": 180}` when you started with `wait_boot: false`.
 - `avd_stop {"name": "qa"}`; `avd_wipe {"name": "qa"}` wipes userdata/cache/snapshots without
   booting (the AVD must be stopped); `avd_delete {"name": "qa"}` (refuses while running unless

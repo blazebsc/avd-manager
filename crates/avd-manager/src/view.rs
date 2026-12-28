@@ -12,16 +12,19 @@ use rune_kit::{
     SelectAppearance, Spinner, TextInput, Toast, ToastRegion,
 };
 
-use avd_core::avd::Avd;
+use avd_core::avd::{self, Avd};
 use avd_core::device::{AdbDeviceInfo, MdnsService, RunningEmulator};
 use avd_core::packages;
 
 use crate::{
-    ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, State,
-    cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
-    close_selects, control_command, control_key, control_rotate, control_screenshot,
-    control_scroll, map_composed_pointer, open_control, open_create, open_edit, open_packages,
-    open_pair, reload_packages, request_action, request_refresh, send_control_text,
+    ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, ExtControls, ExtTab, FormMode,
+    InstallJob, State, cancel_install, cancel_setup, close_control, close_ext, close_form,
+    close_packages, close_pair, close_selects, control_command, control_key, control_rotate,
+    control_rotate_left, control_screenshot, control_scroll, ext_animations, ext_apply_battery,
+    ext_apply_latency, ext_apply_location, ext_battery_charging, ext_bug_report, ext_finger,
+    ext_font_scale, ext_network_profile, ext_phone, ext_record, ext_send_sms, ext_snapshot,
+    ext_ui_mode, map_composed_pointer, open_control, open_create, open_edit, open_ext,
+    open_packages, open_pair, reload_packages, request_action, request_refresh, send_control_text,
     set_device_choice, set_image_choice, start_install, start_setup, submit_form, submit_pair,
     toggle_device_open, toggle_image_open,
 };
@@ -55,6 +58,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     packages_dialog(s, &k, &mut layer);
     pair_dialog(s, &k, &mut layer);
     form_select_overlays(s, &k, &mut layer);
+    ext_dialog(s, &k, &mut layer);
     toast_layer(s, &k, &mut layer);
     rune_kit::root(body, layer)
 }
@@ -205,10 +209,18 @@ fn content(s: &State, k: &Kit) -> El {
         Some(data) => {
             let running: HashMap<&str, &RunningEmulator> =
                 data.running.iter().map(|r| (r.avd.as_str(), r)).collect();
+            let starting = s.starting_avds();
             let rows: Vec<El> = data
                 .avds
                 .iter()
-                .map(|a| avd_row(a, running.get(a.name.as_str()).copied(), k))
+                .map(|a| {
+                    avd_row(
+                        a,
+                        running.get(a.name.as_str()).copied(),
+                        starting.iter().any(|name| name == &a.name),
+                        k,
+                    )
+                })
                 .collect();
             let physical: Vec<&AdbDeviceInfo> =
                 data.adb.iter().filter(|d| d.kind != "emulator").collect();
@@ -501,9 +513,19 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
             .any(|x| x.serial == control.serial && x.state == "device")
     });
     let live = running && control.error.is_none();
+    let connecting = control.frame.is_none() && control.error.is_none();
+    let is_avd = s
+        .data
+        .as_ref()
+        .is_some_and(|d| d.avds.iter().any(|a| a.name == control.avd));
+    let is_network = s.data.as_ref().is_some_and(|d| {
+        d.adb
+            .iter()
+            .any(|x| x.serial == control.serial && x.kind == "network")
+    });
     // Size the framed preview to the window: as tall as fits, less when the window is narrow.
     let aspect = control.frame_aspect.clamp(0.2, 3.0);
-    let avail_h = (window_size.1 - 128.0).max(200.0);
+    let avail_h = (window_size.1 - 172.0).max(200.0);
     let avail_w = (window_size.0 - 372.0 - 30.0 - 76.0).max(140.0);
     let preview_h = (avail_w / aspect).min(avail_h).max(180.0).round();
     control
@@ -539,6 +561,10 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
                         )
                         .child(if live {
                             Badge::new("Live").variant(BadgeVariant::Success).build(k)
+                        } else if connecting {
+                            Badge::new("Starting")
+                                .variant(BadgeVariant::Warning)
+                                .build(k)
                         } else {
                             Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k)
                         })
@@ -555,24 +581,41 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
                         .truncate(),
                 ),
         )
-        .child(
+        .child(if is_avd {
+            let name = control.avd.clone();
             Button::new("Stop emulator")
                 .variant(ButtonVariant::Outline)
-                .disabled(!running)
-                .on_press(|s: &mut State| {
-                    if let Some(name) = s.control.as_ref().map(|c| c.avd.clone()) {
-                        request_action(s, ActionRequest::Stop { name });
-                    }
+                .disabled(control.error.is_some())
+                .on_press(move |s: &mut State| {
+                    request_action(s, ActionRequest::Stop { name: name.clone() });
                 })
                 .build(k)
-                .key("control-stop"),
-        );
+                .key("control-stop")
+        } else if is_network {
+            let serial = control.serial.clone();
+            Button::new("Disconnect")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut State| {
+                    request_action(
+                        s,
+                        ActionRequest::Disconnect {
+                            serial: serial.clone(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("control-disconnect")
+        } else {
+            el().key("control-trailing-empty")
+        });
     col()
         .key("control-page")
         .w_full()
         .h_full()
         .fill(k.c.page)
         .child(header)
+        .child(el().w_full().h(1.0).fill(k.c.border_base))
+        .child(control_toolbar(k))
         .child(el().w_full().h(1.0).fill(k.c.border_base))
         .child(
             el().w_full()
@@ -862,7 +905,7 @@ fn pretty_disk(disk: &str) -> String {
     }
 }
 
-fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
+fn avd_row(a: &Avd, running: Option<&RunningEmulator>, starting: bool, k: &Kit) -> El {
     let display = a.display_name.clone();
     let id_label = (a.display_name != a.name).then(|| a.name.clone());
     let name_edit = a.name.clone();
@@ -870,113 +913,161 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
     let name_delete = a.name.clone();
     let display_wipe = a.display_name.clone();
     let display_delete = a.display_name.clone();
+    let name_stop = a.name.clone();
 
     let mut actions = row().gap(6.0).center_y();
-    match running {
-        Some(_) => {
-            let name_control = a.name.clone();
-            let name_stop = a.name.clone();
-            actions = actions
-                .child(
-                    Button::new("Control")
-                        .variant(ButtonVariant::Contrast)
-                        .help("View the screen and tap, type and press keys")
-                        .on_press(move |s: &mut State| open_control(s, &name_control))
-                        .build(k)
-                        .key(format!("control-{}", a.name)),
-                )
-                .child(
-                    Button::new("Stop")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(move |s: &mut State| {
-                            request_action(
-                                s,
-                                ActionRequest::Stop {
-                                    name: name_stop.clone(),
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key(format!("stop-{}", a.name)),
-                );
-        }
-        None => {
-            let name_start = a.name.clone();
-            let name_cold = a.name.clone();
-            actions = actions
-                .child(
-                    Button::new("Start")
-                        .variant(ButtonVariant::Contrast)
-                        .help("Boot the emulator")
-                        .on_press(move |s: &mut State| {
-                            request_action(
-                                s,
-                                ActionRequest::Start {
-                                    name: name_start.clone(),
-                                    cold: false,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key(format!("start-{}", a.name)),
-                )
-                .child(
-                    Button::new("Cold boot")
-                        .variant(ButtonVariant::Outline)
-                        .help("Ignore the saved snapshot and boot from scratch")
-                        .on_press(move |s: &mut State| {
-                            request_action(
-                                s,
-                                ActionRequest::Start {
-                                    name: name_cold.clone(),
-                                    cold: true,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key(format!("cold-{}", a.name)),
-                );
-        }
+    if starting {
+        actions = actions
+            .child(
+                Button::new("Stop")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(running.is_none())
+                    .on_press(move |s: &mut State| {
+                        request_action(
+                            s,
+                            ActionRequest::Stop {
+                                name: name_stop.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("stop-{}", a.name)),
+            )
+            .child(
+                Button::new("Edit")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(true)
+                    .build(k),
+            )
+            .child(
+                Button::new("Wipe")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(true)
+                    .build(k),
+            )
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(true)
+                    .build(k),
+            );
+    } else if running.is_some() {
+        let name_control = a.name.clone();
+        actions = actions
+            .child(
+                Button::new("Control")
+                    .variant(ButtonVariant::Contrast)
+                    .help("View the screen and tap, type and press keys")
+                    .on_press(move |s: &mut State| open_control(s, &name_control))
+                    .build(k)
+                    .key(format!("control-{}", a.name)),
+            )
+            .child(
+                Button::new("Stop")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |s: &mut State| {
+                        request_action(
+                            s,
+                            ActionRequest::Stop {
+                                name: name_stop.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("stop-{}", a.name)),
+            );
+    } else {
+        let name_start = a.name.clone();
+        let name_cold = a.name.clone();
+        actions = actions
+            .child(
+                Button::new("Start")
+                    .variant(ButtonVariant::Contrast)
+                    .help("Boot the emulator")
+                    .on_press(move |s: &mut State| {
+                        request_action(
+                            s,
+                            ActionRequest::Start {
+                                name: name_start.clone(),
+                                cold: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("start-{}", a.name)),
+            )
+            .child(
+                Button::new("Cold boot")
+                    .variant(ButtonVariant::Outline)
+                    .help("Ignore the saved snapshot and boot from scratch")
+                    .on_press(move |s: &mut State| {
+                        request_action(
+                            s,
+                            ActionRequest::Start {
+                                name: name_cold.clone(),
+                                cold: true,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("cold-{}", a.name)),
+            );
     }
-    actions = actions
-        .child(
-            Button::new("Edit")
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut State| open_edit(s, &name_edit))
-                .build(k)
-                .key(format!("edit-{}", a.name)),
-        )
-        .child(
-            Button::new("Wipe")
-                .variant(ButtonVariant::Ghost)
-                .help("Delete user data and snapshots")
-                .on_press(move |s: &mut State| {
-                    s.confirm = Some(Confirm {
-                        kind: ConfirmKind::Wipe,
-                        name: name_wipe.clone(),
-                        display: display_wipe.clone(),
-                    });
-                })
-                .build(k)
-                .key(format!("wipe-{}", a.name)),
-        )
-        .child(
-            Button::new("Delete")
-                .variant(ButtonVariant::Ghost)
-                .help("Delete this virtual device and its disk data")
-                .on_press(move |s: &mut State| {
-                    s.confirm = Some(Confirm {
-                        kind: ConfirmKind::Delete,
-                        name: name_delete.clone(),
-                        display: display_delete.clone(),
-                    });
-                })
-                .build(k)
-                .key(format!("delete-{}", a.name)),
-        );
+    if !starting {
+        actions = actions
+            .child(
+                Button::new("Edit")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut State| open_edit(s, &name_edit))
+                    .build(k)
+                    .key(format!("edit-{}", a.name)),
+            )
+            .child(
+                Button::new("Wipe")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Delete user data and snapshots")
+                    .on_press(move |s: &mut State| {
+                        s.confirm = Some(Confirm {
+                            kind: ConfirmKind::Wipe,
+                            name: name_wipe.clone(),
+                            display: display_wipe.clone(),
+                        });
+                    })
+                    .build(k)
+                    .key(format!("wipe-{}", a.name)),
+            )
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Ghost)
+                    .help("Delete this virtual device and its disk data")
+                    .on_press(move |s: &mut State| {
+                        s.confirm = Some(Confirm {
+                            kind: ConfirmKind::Delete,
+                            name: name_delete.clone(),
+                            display: display_delete.clone(),
+                        });
+                    })
+                    .build(k)
+                    .key(format!("delete-{}", a.name)),
+            );
+    }
 
-    let status = match running {
-        Some(r) => row()
+    let status = if starting {
+        let mut row = row().gap(8.0).center_y().child(
+            Badge::new("Starting")
+                .variant(BadgeVariant::Warning)
+                .build(k),
+        );
+        if let Some(emulator) = running {
+            row = row.child(
+                text(emulator.serial.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_faint),
+            );
+        }
+        row
+    } else if let Some(emulator) = running {
+        row()
             .gap(8.0)
             .center_y()
             .child(
@@ -985,12 +1076,14 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
                     .build(k),
             )
             .child(
-                text(r.serial.clone())
+                text(emulator.serial.clone())
                     .font(k.ty.small)
                     .color(k.c.text_faint),
-            ),
-        None => row().child(Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k)),
-    };
+            )
+    } else {
+        row().child(Badge::new("Stopped").variant(BadgeVariant::Subtle).build(k))
+    }
+    .key(format!("state-{}", a.name));
 
     let mut details: Vec<String> = Vec::new();
     if !a.api.is_empty() {
@@ -1288,6 +1381,614 @@ fn pair_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .fit()
         .open(true)
         .on_close(|s: &mut State| close_pair(s))
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
+}
+
+// ---------------------------------------------------------------- toolbar and Extended Controls
+
+fn toolbar_button(label: &str, key: &'static str, k: &Kit, action: fn(&mut State)) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .on_press(move |s: &mut State| action(s))
+        .build(k)
+        .key(key)
+}
+
+fn control_toolbar(k: &Kit) -> El {
+    row()
+        .key("control-toolbar")
+        .w_full()
+        .px(18.0)
+        .py(6.0)
+        .gap(2.0)
+        .center_y()
+        .child(toolbar_button("Power", "tb-power", k, |s| {
+            control_key(s, "power")
+        }))
+        .child(toolbar_button("Vol −", "tb-volume-down", k, |s| {
+            control_key(s, "volume_down")
+        }))
+        .child(toolbar_button("Vol +", "tb-volume-up", k, |s| {
+            control_key(s, "volume_up")
+        }))
+        .child(toolbar_button(
+            "Rotate L",
+            "tb-rotate-left",
+            k,
+            control_rotate_left,
+        ))
+        .child(toolbar_button(
+            "Rotate R",
+            "tb-rotate-right",
+            k,
+            control_rotate,
+        ))
+        .child(toolbar_button("Back", "tb-back", k, |s| {
+            control_key(s, "back")
+        }))
+        .child(toolbar_button("Home", "tb-home", k, |s| {
+            control_key(s, "home")
+        }))
+        .child(toolbar_button("Recents", "tb-recents", k, |s| {
+            control_key(s, "app_switch")
+        }))
+        .child(toolbar_button(
+            "Screenshot",
+            "tb-screenshot",
+            k,
+            control_screenshot,
+        ))
+        .child(spacer())
+        .child(toolbar_button("More…", "tb-more", k, open_ext))
+}
+
+fn ext_title(k: &Kit, title: &str) -> El {
+    text(title.to_string())
+        .font(TextStyle::new(16.0, 600.0).lh(22.0))
+        .color(k.c.text_base)
+}
+
+fn ext_text(k: &Kit, body: &str) -> El {
+    text(body.to_string())
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .wrap()
+}
+
+fn ext_field(
+    k: &Kit,
+    label: &str,
+    edit: &TextEdit,
+    key: &'static str,
+    pick: fn(&mut ExtControls) -> &mut TextEdit,
+) -> El {
+    Field::new()
+        .label(label)
+        .control(
+            TextInput::new(edit)
+                .width(None)
+                .on_edit(move |s: &mut State| pick(s.ext.as_mut().expect("ext open")))
+                .build(k),
+        )
+        .build(k)
+        .key(key)
+}
+
+fn ext_button(k: &Kit, label: &str, key: &'static str, action: fn(&mut State)) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .on_press(move |s: &mut State| action(s))
+        .build(k)
+        .key(key)
+}
+
+fn ext_panel(s: &State, ext: &ExtControls, control: &Control, k: &Kit) -> El {
+    let mut panel = col().key("ext-panel").w_full().gap(12.0);
+    match ext.tab {
+        ExtTab::Displays => {
+            panel = panel
+                .child(ext_title(k, "Displays"))
+                .child(ext_text(k, "Primary display"))
+                .child(
+                    text(format!(
+                        "{} × {} px · layout profile from the device skin",
+                        control.device_size.0, control.device_size.1
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base),
+                )
+                .child(ext_text(
+                    k,
+                    "Rotation is controlled from the toolbar. Secondary displays are not configurable from the emulator console.",
+                ));
+        }
+        ExtTab::Cellular => {
+            panel = panel
+                .child(ext_title(k, "Cellular"))
+                .child(ext_text(
+                    k,
+                    "Network profile (download/upload speed and latency):",
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Full")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "full"))
+                                .build(k)
+                                .key("ext-net-full"),
+                        )
+                        .child(
+                            Button::new("LTE")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "lte"))
+                                .build(k)
+                                .key("ext-net-lte"),
+                        )
+                        .child(
+                            Button::new("HSDPA")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "hsdpa"))
+                                .build(k)
+                                .key("ext-net-hsdpa"),
+                        )
+                        .child(
+                            Button::new("UMTS")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "umts"))
+                                .build(k)
+                                .key("ext-net-umts"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Edge")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "edge"))
+                                .build(k)
+                                .key("ext-net-edge"),
+                        )
+                        .child(
+                            Button::new("GPRS")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "gprs"))
+                                .build(k)
+                                .key("ext-net-gprs"),
+                        )
+                        .child(
+                            Button::new("GSM")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_network_profile(s, "gsm"))
+                                .build(k)
+                                .key("ext-net-gsm"),
+                        ),
+                )
+                .child(ext_field(
+                    k,
+                    "Latency (ms)",
+                    &ext.latency,
+                    "ext-latency",
+                    |e| &mut e.latency,
+                ))
+                .child(ext_button(
+                    k,
+                    "Apply latency",
+                    "ext-latency-apply",
+                    ext_apply_latency,
+                ));
+        }
+        ExtTab::Battery => {
+            panel = panel
+                .child(ext_title(k, "Battery"))
+                .child(ext_field(
+                    k,
+                    "Battery level (0-100)",
+                    &ext.battery_level,
+                    "ext-battery-level",
+                    |e| &mut e.battery_level,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(ext_button(
+                            k,
+                            "Set level",
+                            "ext-battery-set",
+                            ext_apply_battery,
+                        ))
+                        .child(
+                            Button::new("Charging")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_battery_charging(s, true))
+                                .build(k)
+                                .key("ext-battery-charging"),
+                        )
+                        .child(
+                            Button::new("Discharging")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_battery_charging(s, false))
+                                .build(k)
+                                .key("ext-battery-discharging"),
+                        ),
+                );
+        }
+        ExtTab::Camera => {
+            panel = panel
+                .child(ext_title(k, "Camera"))
+                .child(ext_text(k, "Camera uses the emulator's configured virtual scene or host webcam. The emulator console does not expose a camera switch, so this panel is informational."));
+        }
+        ExtTab::Location => {
+            panel = panel
+                .child(ext_title(k, "Location"))
+                .child(ext_field(
+                    k,
+                    "Latitude",
+                    &ext.latitude,
+                    "ext-latitude",
+                    |e| &mut e.latitude,
+                ))
+                .child(ext_field(
+                    k,
+                    "Longitude",
+                    &ext.longitude,
+                    "ext-longitude",
+                    |e| &mut e.longitude,
+                ))
+                .child(ext_button(
+                    k,
+                    "Apply location",
+                    "ext-location-apply",
+                    ext_apply_location,
+                ));
+        }
+        ExtTab::Phone => {
+            panel = panel
+                .child(ext_title(k, "Phone"))
+                .child(ext_field(
+                    k,
+                    "Phone number",
+                    &ext.phone_number,
+                    "ext-phone-number",
+                    |e| &mut e.phone_number,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Call")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_phone(s, false))
+                                .build(k)
+                                .key("ext-call"),
+                        )
+                        .child(
+                            Button::new("End call")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_phone(s, true))
+                                .build(k)
+                                .key("ext-end-call"),
+                        ),
+                )
+                .child(ext_field(
+                    k,
+                    "SMS text",
+                    &ext.sms_text,
+                    "ext-sms-text",
+                    |e| &mut e.sms_text,
+                ))
+                .child(ext_button(k, "Send SMS", "ext-sms-send", ext_send_sms));
+        }
+        ExtTab::DirectionalPad => {
+            panel = panel
+                .child(ext_title(k, "Directional pad"))
+                .child(ext_text(
+                    k,
+                    "Sends hardware D-pad key events to the device.",
+                ))
+                .child(
+                    col()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            row().gap(6.0).child(
+                                Button::new("Up")
+                                    .variant(ButtonVariant::Outline)
+                                    .on_press(|s: &mut State| control_key(s, "up"))
+                                    .build(k)
+                                    .key("dpad-up")
+                                    .w(96.0),
+                            ),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(
+                                    Button::new("Left")
+                                        .variant(ButtonVariant::Outline)
+                                        .on_press(|s: &mut State| control_key(s, "left"))
+                                        .build(k)
+                                        .key("dpad-left")
+                                        .w(96.0),
+                                )
+                                .child(
+                                    Button::new("OK")
+                                        .variant(ButtonVariant::Contrast)
+                                        .on_press(|s: &mut State| control_key(s, "center"))
+                                        .build(k)
+                                        .key("dpad-ok")
+                                        .w(96.0),
+                                )
+                                .child(
+                                    Button::new("Right")
+                                        .variant(ButtonVariant::Outline)
+                                        .on_press(|s: &mut State| control_key(s, "right"))
+                                        .build(k)
+                                        .key("dpad-right")
+                                        .w(96.0),
+                                ),
+                        )
+                        .child(
+                            row().gap(6.0).child(
+                                Button::new("Down")
+                                    .variant(ButtonVariant::Outline)
+                                    .on_press(|s: &mut State| control_key(s, "down"))
+                                    .build(k)
+                                    .key("dpad-down")
+                                    .w(96.0),
+                            ),
+                        ),
+                );
+        }
+        ExtTab::Microphone => {
+            panel = panel
+                .child(ext_title(k, "Microphone"))
+                .child(ext_text(k, "Host microphone input follows the emulator audio flags at launch. There is no emulator console toggle."));
+        }
+        ExtTab::Fingerprint => {
+            panel = panel
+                .child(ext_title(k, "Fingerprint"))
+                .child(ext_text(k, "Touches a fingerprint sensor id. Enroll a fingerprint in Android's security settings first."))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(Button::new("Finger 1").variant(ButtonVariant::Outline).on_press(|s: &mut State| ext_finger(s, 1)).build(k).key("ext-finger-1"))
+                        .child(Button::new("Finger 2").variant(ButtonVariant::Outline).on_press(|s: &mut State| ext_finger(s, 2)).build(k).key("ext-finger-2"))
+                        .child(Button::new("Finger 3").variant(ButtonVariant::Outline).on_press(|s: &mut State| ext_finger(s, 3)).build(k).key("ext-finger-3")),
+                );
+        }
+        ExtTab::VirtualSensors => {
+            panel = panel
+                .child(ext_title(k, "Virtual sensors"))
+                .child(ext_text(k, "Accelerometer, gyroscope and magnetometer follow the emulator's rotation state. Rotate the device with the buttons below or the toolbar."))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(ext_button(k, "Rotate left", "ext-sensor-rotate-left", control_rotate_left))
+                        .child(ext_button(k, "Rotate right", "ext-sensor-rotate-right", control_rotate)),
+                );
+        }
+        ExtTab::BugReport => {
+            panel = panel
+                .child(ext_title(k, "Bug report"))
+                .child(ext_text(k, "Collects a full Android bug report (system info, logs, dumpsys). It runs in the background and can take a minute; the saved zip path appears in a toast."))
+                .child(ext_button(k, "Save bug report", "ext-bugreport", ext_bug_report));
+        }
+        ExtTab::Snapshots => {
+            let is_avd = s
+                .data
+                .as_ref()
+                .is_some_and(|d| d.avds.iter().any(|a| a.name == control.avd));
+            let names: Vec<String> = if is_avd {
+                s.data
+                    .as_ref()
+                    .and_then(|d| d.sdk.as_ref())
+                    .map(|sdk| {
+                        avd::avd_snapshots(sdk, &control.avd)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|snap| snap.name)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            panel = panel
+                .child(ext_title(k, "Snapshots"))
+                .child(if is_avd {
+                    ext_text(
+                        k,
+                        &format!(
+                            "Saved snapshots: {}",
+                            if names.is_empty() {
+                                "none yet".to_string()
+                            } else {
+                                names.join(", ")
+                            }
+                        ),
+                    )
+                } else {
+                    ext_text(
+                        k,
+                        "Snapshots are only available for emulators, not physical devices.",
+                    )
+                })
+                .child(ext_field(
+                    k,
+                    "Snapshot name",
+                    &ext.snapshot_name,
+                    "ext-snapshot-name",
+                    |e| &mut e.snapshot_name,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Save snapshot")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_snapshot(s, false))
+                                .build(k)
+                                .key("ext-snapshot-save"),
+                        )
+                        .child(
+                            Button::new("Load snapshot")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_snapshot(s, true))
+                                .build(k)
+                                .key("ext-snapshot-load"),
+                        ),
+                );
+        }
+        ExtTab::Record => {
+            panel = panel
+                .child(ext_title(k, "Record and Playback"))
+                .child(ext_text(k, "Records the screen with adb screenrecord for the chosen number of seconds and saves an MP4 in the system temp folder."))
+                .child(ext_field(k, "Seconds (1-180)", &ext.record_seconds, "ext-record-seconds", |e| &mut e.record_seconds))
+                .child(ext_button(k, "Start recording", "ext-record-start", ext_record));
+        }
+        ExtTab::Settings => {
+            panel = panel
+                .child(ext_title(k, "Settings"))
+                .child(ext_text(k, "Dark mode"))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Dark")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_ui_mode(s, "yes"))
+                                .build(k)
+                                .key("ext-night-yes"),
+                        )
+                        .child(
+                            Button::new("Light")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_ui_mode(s, "no"))
+                                .build(k)
+                                .key("ext-night-no"),
+                        )
+                        .child(
+                            Button::new("Auto")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_ui_mode(s, "auto"))
+                                .build(k)
+                                .key("ext-night-auto"),
+                        ),
+                )
+                .child(ext_field(
+                    k,
+                    "Font scale (0.5-3.0)",
+                    &ext.font_scale,
+                    "ext-font-scale",
+                    |e| &mut e.font_scale,
+                ))
+                .child(ext_button(
+                    k,
+                    "Apply font scale",
+                    "ext-font-apply",
+                    ext_font_scale,
+                ))
+                .child(ext_text(k, "Animations"))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            Button::new("On")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_animations(s, true))
+                                .build(k)
+                                .key("ext-anim-on"),
+                        )
+                        .child(
+                            Button::new("Off")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(|s: &mut State| ext_animations(s, false))
+                                .build(k)
+                                .key("ext-anim-off"),
+                        ),
+                );
+        }
+        ExtTab::Help => {
+            panel = panel
+                .child(ext_title(k, "Help"))
+                .child(ext_text(k, "The emulator runs without its own window and is drawn inside this app with its device bezel. Click the preview to tap, or use the toolbar for power, volume, rotation, keyboard navigation, screenshots and more. Type text from the Text box on the right, or use keys like Back, Home, Enter, Escape and the directional pad here."));
+        }
+    }
+    panel
+}
+
+fn ext_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(ext) = &s.ext else { return };
+    let Some(control) = &s.control else { return };
+    let mut sidebar = col().key("ext-sidebar").w(176.0).gap(2.0);
+    for tab in ExtTab::ALL {
+        let tab = *tab;
+        sidebar = sidebar.child(
+            Button::new(tab.label())
+                .variant(if ext.tab == tab {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .on_press(move |s: &mut State| {
+                    if let Some(ext) = s.ext.as_mut() {
+                        ext.tab = tab;
+                    }
+                    if let Some(control) = s.control.as_ref() {
+                        let _ = control;
+                    }
+                })
+                .build(k)
+                .key(format!("ext-tab-{}", tab.key()))
+                .w_full(),
+        );
+    }
+    let body = row()
+        .key("ext-body")
+        .w_full()
+        .h(466.0)
+        .gap(14.0)
+        .child(sidebar)
+        .child(el().w(1.0).h_full().fill(k.c.border_base))
+        .child(
+            col()
+                .key("ext-content")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .padding(4.0)
+                .child(ext_panel(s, ext, control, k)),
+        );
+    let footer = row().w_full().justify_end().child(
+        Button::new("Close")
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut State| close_ext(s))
+            .build(k)
+            .key("ext-close"),
+    );
+    Dialog::new("ext-dialog", "Extended Controls")
+        .description(format!("{} · {}", control.display, control.serial))
+        .width(880.0)
+        .fit()
+        .open(true)
+        .on_close(|s: &mut State| close_ext(s))
         .child(body)
         .footer(footer)
         .build(k, layer);
@@ -2040,6 +2741,17 @@ mod tests {
         assert!(rt.find("nav-screenshot").is_some());
         assert!(rt.find("nav-volume-down").is_some());
         assert!(rt.find("nav-volume-up").is_some());
+        assert!(rt.find("tb-power").is_some());
+        assert!(rt.find("tb-rotate-left").is_some());
+        assert!(rt.find("tb-more").is_some());
+
+        // "More…" opens the Extended Controls dialog.
+        click(&mut rt, "tb-more");
+        rt.frame(0.0);
+        assert!(rt.state.ext.is_some(), "extended controls dialog opened");
+        click(&mut rt, "ext-close");
+        rt.frame(0.0);
+        assert!(rt.state.ext.is_none(), "dialog closed again");
 
         // Tapping the preview queues a tap command without panicking.
         let (x, y) = rt.find("device-screen").unwrap();
@@ -2171,5 +2883,91 @@ mod tests {
         click(&mut rt, "pair-cancel");
         rt.frame(0.0);
         assert!(rt.state.pair.is_none());
+    }
+
+    #[test]
+    fn starting_state_shows_starting_badge_instead_of_start() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            *s = crate::demo_state();
+            if let Some(data) = s.data.as_mut() {
+                // The emulator is attached but has not finished booting yet.
+                data.booted.clear();
+            }
+        });
+        rt.frame(0.0);
+        assert!(rt.find("state-Pixel_8_API_36").is_some());
+        assert!(
+            rt.find("start-Pixel_8_API_36").is_none(),
+            "a starting AVD must not offer Start"
+        );
+        assert!(rt.find("stop-Pixel_8_API_36").is_some());
+
+        // A requested start that is not attached to adb yet is also "Starting".
+        rt.update(|s, _| {
+            *s = crate::demo_state();
+            if let Some(data) = s.data.as_mut() {
+                data.running.clear();
+            }
+            s.starting
+                .push(("Pixel_Tablet_API_36".to_string(), std::time::Instant::now()));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("state-Pixel_Tablet_API_36").is_some());
+        assert!(rt.find("start-Pixel_Tablet_API_36").is_none());
+        assert!(
+            rt.find("start-AOSP_API_35").is_some(),
+            "other stopped AVDs still offer Start"
+        );
+    }
+
+    #[test]
+    fn extended_controls_dialog_switches_tabs_and_validates_input() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| crate::scene_ext(s));
+        rt.frame(0.0);
+        assert!(rt.find("ext-dialog").is_some() || rt.find("ext-body").is_some());
+        assert!(rt.find("ext-tab-battery").is_some());
+        assert!(
+            rt.find("ext-net-edge").is_some(),
+            "Cellular tab is active in the scene"
+        );
+
+        // Switch to Battery and check its controls.
+        click(&mut rt, "ext-tab-battery");
+        rt.frame(0.0);
+        assert!(rt.find("ext-battery-level").is_some());
+        assert!(rt.find("ext-battery-set").is_some());
+        assert!(rt.find("ext-battery-charging").is_some());
+
+        // Switch to Phone and check its controls.
+        click(&mut rt, "ext-tab-phone");
+        rt.frame(0.0);
+        assert!(rt.find("ext-call").is_some());
+        assert!(rt.find("ext-sms-send").is_some());
+
+        // Switch to Directional pad.
+        click(&mut rt, "ext-tab-dpad");
+        rt.frame(0.0);
+        assert!(rt.find("dpad-up").is_some());
+        assert!(rt.find("dpad-ok").is_some());
+
+        // Invalid location input shows an error toast instead of sending a command.
+        click(&mut rt, "ext-tab-location");
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            let ext = s.ext.as_mut().unwrap();
+            ext.latitude = TextEdit::new("not-a-number");
+            crate::ext_apply_location(s);
+        });
+        let toast = rt.state.toast.as_ref().expect("validation toast");
+        assert!(toast.error);
+        assert!(toast.title.contains("Latitude"));
+
+        // Close returns to the control page.
+        click(&mut rt, "ext-close");
+        rt.frame(0.0);
+        assert!(rt.state.ext.is_none());
+        assert!(rt.find("device-screen").is_some());
     }
 }
