@@ -1,0 +1,15 @@
+//! Shared, UI-free logic for `avd-manager` (GUI) and `avd-mcp` (agent server).
+//!
+//! Everything shells out to the official Android SDK tools (`avdmanager`, `emulator`,
+//! `adb`, `sdkmanager`) and reads the plain-text AVD files, so it stays compatible with
+//! AVDs created by Android Studio.
+
+pub mod avd;
+pub mod device;
+pub mod packages;
+pub mod sdk;
+
+pub use avd::{Avd, CreateAvd, LaunchOptions};
+pub use device::{BootInfo, RefTable, RunningEmulator, SnapNode, Snapshot, UiNode};
+pub use packages::{DeviceDef, Package, SystemImage};
+pub use sdk::Sdk;

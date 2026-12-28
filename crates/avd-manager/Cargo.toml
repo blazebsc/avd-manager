@@ -1,0 +1,21 @@
+[package]
+name = "avd-manager"
+description = "A GTK-free Rune GUI to manage Android Virtual Devices without Android Studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "avd-manager"
+path = "src/main.rs"
+
+[dependencies]
+avd-core = { workspace = true }
+rune = { workspace = true }
+rune-kit = { workspace = true }
+
+[features]
+# Release builds keep Rune's --snap/--tree/--script headless tooling for CI snapshots.
+tooling = ["rune/tooling"]

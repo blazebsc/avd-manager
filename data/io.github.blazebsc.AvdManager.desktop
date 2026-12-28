@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AVD Manager
+GenericName=Android Virtual Device Manager
+Comment=Create, start and manage Android emulators without Android Studio
+Exec=avd-manager
+Icon=io.github.blazebsc.AvdManager
+Terminal=false
+Categories=Development;
+Keywords=android;emulator;avd;virtual;device;sdk;
+StartupNotify=true

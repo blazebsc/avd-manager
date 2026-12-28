@@ -1,0 +1,197 @@
+---
+name: avd-emulator
+description: Drive Android emulators (AVDs) with the avd-mcp MCP tools or CLI - create/start/stop AVDs, download system images with sdkmanager, install and launch APKs, read the screen as text with @eN refs, tap/type/scroll/swipe, wait for UI, read logcat and take screenshots. Use for Android QA, UI automation, crash triage, reproduction steps, or running Android apps on Linux without Android Studio.
+---
+
+# Driving Android emulators (avd-mcp)
+
+`avd-mcp` manages Android Virtual Devices (AVDs) and drives running emulators through the
+official Android SDK tools (`emulator`, `avdmanager`, `adb`, `sdkmanager`). It is the same tool
+set over MCP (stdio) and as a plain shell command, so every tool below can also be run as
+`avd-mcp call <tool> '<json>'`.
+
+**Always pass `avd`** (the AVD name) when more than one emulator is running. When omitted, device
+tools use `$AVD_MCP_AVD` if set, otherwise the only running emulator. Never assume it is yours
+when several are running.
+
+Every tool's exact arguments are in `tools/list`; this file teaches the loop.
+
+## 1. Get an emulator
+
+Tools that manage AVDs return JSON (with `"schema": 1`). Typical start:
+
+```jsonc
+avd_status {}                                             // what is running, adb devices
+avd_list {}                                               // every AVD: image, ram_mb, cores, disk, running
+system_images {}                                          // installed system images (package paths)
+sdk_list_packages {"query": "android-36", "system_images_only": true}   // downloadable images (network, slow)
+sdk_install {"package": "system-images;android-36;google_apis;x86_64"}  // downloads + accepts licenses, blocks
+device_profiles {}                                        // device ids for avd_create (pixel_8, ...)
+avd_create {"name": "qa", "image": "system-images;android-36;google_apis;x86_64", "device": "pixel_8", "ram_mb": 2048, "cores": 2, "disk_gb": 8}
+avd_start {"name": "qa", "headless": true}                // waits for boot by default; returns serial, booted, elapsed_ms
+```
+
+- `sdk_install` streams no progress to MCP; large system images (1-2 GB) take minutes and the call
+  blocks until `sdkmanager` exits. It accepts licenses automatically. `sdk_list_packages` is also
+  network-bound (5-20 s).
+- `avd_start` starts a **detached** emulator process and waits for `sys.boot_completed=1` (default
+  timeout 180 s; cold boots on a fresh AVD can take 1-3 minutes). Options: `cold: true` (ignore
+  snapshot), `headless: true` (no window — use this for agent work), `wipe: true` (wipe data first,
+  implies cold). Starting an AVD that is already running is an error.
+- `avd_wait_boot {"name": "qa", "timeout_s": 180}` when you started with `wait_boot: false`.
+- `avd_stop {"name": "qa"}`; `avd_wipe {"name": "qa"}` wipes userdata/cache/snapshots without
+  booting (the AVD must be stopped); `avd_delete {"name": "qa"}` (refuses while running unless
+  `stop: true`); `avd_edit {"name": "qa", "ram_mb": 4096, "cores": 4, "disk_gb": 16}`.
+- `avd_status {"avd": "qa"}` gives running/serial/booted/foreground/screen `[w,h]`. With no
+  arguments it lists all running emulators and adb devices.
+- `sdk_status {}` reports SDK root, tool paths, AVD home and host ABI (`x86_64` or `arm64-v8a`).
+  Only system images matching the host ABI can boot with hardware acceleration.
+- SDK environment: `sdk_*` and `avd_*` management tools work without a running emulator. Device
+  tools need one running. If no SDK is found (`sdk_status.found == false`), tell the user to set
+  `ANDROID_HOME` to an SDK root that has `emulator/`, `cmdline-tools/latest/bin` and
+  `platform-tools`.
+
+## 2. Install and launch apps
+
+```jsonc
+app_install {"apk": "/abs/path/app-debug.apk"}             // adb install -r -g (grants runtime permissions)
+app_list {}                                                // third-party packages; all=true for system apps
+app_launch {"app": "com.example.app"}                     // package name or package/.Activity; returns the next screen
+app_launch {"app": "com.example.app/.MainActivity"}
+app_terminate {"package": "com.example.app"}               // force-stop; returns the next screen
+app_uninstall {"package": "com.example.app"}
+```
+
+`app_launch` resolves the launcher activity and waits with `am start -W`, then answers with the
+next screen (or the action line only with `after: "none"`).
+
+## 3. The loop: snapshot, act, read the answer
+
+**The screen is text.** `snapshot` returns the `uiautomator` hierarchy as one line per element with
+a stable reference, role, label, resource-id, states and the tap point in **screen pixels**:
+
+```
+device Pixel_10 · 1080x2424 · com.android.settings/.Settings
+@e1 text "Settings" id=com.android.settings:id/home (540,120)
+@e2 text "Network & internet" id=com.android.settings:id/dashboard_tile [clickable] (540,420)
+@e3 textfield desc="Search settings" id=com.android.settings:id/search (540,260) [focused]
+@e4 button "Sign in" id=com.example.app:id/sign_in (540,2060)
+```
+
+- **Refs are stable within a session**: an element seen on screen keeps its `@eN` across snapshots
+  and tool calls while it stays on screen with the same text and resource-id. A text field keeps
+  its ref while you type into it (fields key on their resource-id). Moving to another screen gives
+  its elements new refs even if they reuse the same resource-id (e.g. `android:id/title`), and an
+  element that leaves the screen gets a fresh ref if it comes back. Refs persist across calls in
+  one MCP server session; each `avd-mcp call` invocation is a fresh process, so in the shell
+  fallback target by text or `id:` (or coordinates) instead of `@eN`.
+- **Actions answer with the next screen.** `tap`, `long_press`, `swipe`, `scroll`, `type_text`,
+  `key`, `app_launch` and `app_terminate` sleep `settle_ms` (default 450 ms), take a fresh snapshot
+  and answer with an action line plus the screen — or `The screen did not change.` when the
+  snapshot is identical to the previous one (saves tokens). `after: "diff"` answers only changed
+  lines (`+` new, `-` gone); `after: "none"` answers just the action line. Pass `after: "none"` and
+  call `snapshot` yourself if you prefer.
+- **Targets** work for `tap`, `long_press` and `type_text.target`:
+  - `@e3` — ref from the last snapshot
+  - `id:sign_in` or `id:com.example.app:id/sign_in` — resource-id exact or suffix after `/`
+  - visible text or content description: exact match first, then prefix, then substring
+    (case-insensitive), preferring tappable/editable elements.
+  - or pass numeric pixel coordinates as `x` and `y` (with no `target`).
+  If nothing matches, the error lists visible labels.
+- **Typing**: `type_text {"text": "me@example.com"}` types into the focused field; add
+  `"target": "Email"` to tap a field first, `"clear": true` to empty it (select all + delete; needs
+  API 31+ for `input keycombination`), `"submit": true` to press Enter (IME action) afterwards.
+  `type_text` sends ASCII through `adb shell input text` (spaces are handled); non-ASCII text and
+  characters like emoji do not work through `input text`.
+- **Keys**: `key {"key": "back"}` — names: `back`, `home`, `enter`, `tab`, `delete`, `escape`,
+  `up`, `down`, `left`, `right`, `menu`, `app_switch`, `power`, `volume_up`, `volume_down`,
+  `space`, `move_end`, `move_home`, `camera`; also `KEYCODE_*`, numeric keycodes, or one letter/digit.
+- **Scrolling**: `scroll {"direction": "down"}` reveals content further down (finger swipes up);
+  `up`/`left`/`right` likewise. `amount` is the fraction of the screen (default 0.5); `at: "x,y"`
+  picks the start point. `swipe {"x1":..,"y1":..,"x2":..,"y2":..,"duration_ms":300}` for arbitrary
+  drags; `long_press {"target": "row"}` holds 700 ms by default (`duration_ms`).
+- **Coordinates are device pixels** (the same units as `snapshot` `(x,y)` and the `wm size` in the
+  header), not dp. On a 1080x2424 Pixel profile, dp×2.625 = px.
+- Setting `after: "diff"` on an action diffs against the last snapshot this session saw on that
+  AVD (any `snapshot`, action, `wait_for`, `expect` or `batch` step updates it).
+
+## 4. Checks and batches
+
+```jsonc
+wait_for {"target": "Welcome", "timeout_s": 15}    // PASS + screen, or FAIL (isError) + screen
+wait_for {"target": "Loading", "gone": true}      // wait until something disappears
+expect {"target": "Sign in", "contains": "Sign"}   // immediate check, PASS/FAIL with the screen
+expect {"target": "Error", "gone": true}
+wait {"seconds": 2}                                // let something load between steps (max 30)
+```
+
+- `wait_for` polls a fresh snapshot every ~350 ms until the target matches (or is absent with
+  `gone: true`) and at least `timeout_s` (default 10) elapses, then returns `FAIL (isError)` with
+  the screen as it was. `expect` is the same check with timeout 0 unless `timeout_s` is given.
+  `contains` additionally requires the matched element's text/description to contain a substring.
+  A missing target's error lists visible labels — read it before guessing another selector.
+- `batch` runs several tools in one call:
+  `batch {"steps": [{"tool": "tap", "args": {"target": "Sign in"}}, {"tool": "type_text", "args": {"text": "hi"}}, {"tool": "expect", "args": {"target": "Home", "timeout_s": 10}}]}`
+  Every step is validated (known tool, required arguments) before the first one runs; the batch
+  stops at the first failing step unless `stop_on_error: false`; `batch` cannot be nested; max 50
+  steps. Each step's result is printed in order.
+
+## 5. Screenshots (only when pixels matter)
+
+`snapshot` reads accessibility nodes. WebViews, games, video surfaces, custom canvases and some
+Flutter/Compose elements may show few or no nodes — if a snapshot is empty or thin, take
+`screenshot {"path": "/tmp/screen.png"}` (default path: system temp dir `avd-<name>-screen.png`).
+It returns the saved path. Look at layout, colours, images or rendering there; use snapshot for
+everything else.
+
+## 6. Logs
+
+```jsonc
+logcat {}                                          // last 100 lines of the ring buffer
+logcat {"package": "com.example.app", "lines": 300, "filter": "FATAL EXCEPTION"}
+logcat {"package": "com.example.app", "clear": true}   // clear buffer before reproducing
+```
+
+When `package` is given, logcat is restricted to the app's current pid (`pidof`). `filter` keeps
+only lines containing the text (case-insensitive). Crash traces look like:
+`FATAL EXCEPTION: main`, `Process: com.example.app, PID: 1234`, `java.lang.NullPointerException: ...`
+followed by `at com.example.app...` frames. `ANR in com.example.app` marks a hang.
+
+## 7. Files between computer and device
+
+`push_file {"local": "/tmp/seed.db", "remote": "/sdcard/Download/seed.db"}` and
+`pull_file {"remote": "/sdcard/Download/report.txt", "local": "/tmp/report.txt"}`.
+
+## 8. MCP setup
+
+- **OpenCode** (`~/.config/opencode/opencode.json`):
+  `"mcp": { "avd": { "type": "local", "command": ["avd-mcp"] } }`
+- **Claude Code**: `claude mcp add avd -- avd-mcp`
+- Any MCP client: `{ "mcpServers": { "avd": { "command": "/path/to/avd-mcp" } } }`
+- Install this skill for agents: `avd-mcp skill install` (writes to `~/.config/opencode/skills`,
+  `~/.claude/skills` and `~/.agents/skills`; `--scope project` for `./.opencode`, `./.claude`,
+  `./.agents`; `--dir DIR` for one folder). `avd-mcp skill` prints it.
+- Ready-made prompts (`prompts/list`): `qa_audit`, `crash_triage`, `explore_flow`.
+- Resources: `avd://devices` (JSON list) and `avd://device/{avd}/snapshot` (text screen).
+- Shell fallback: `avd-mcp call avd_list '{}'`, `avd-mcp call snapshot '{"avd":"qa"}'`.
+
+## Gotchas
+
+- **Boot is slow**: a cold boot or first boot of a new image can take 1-3 minutes; warm boots
+  15-45 s. `avd_start` blocks until booted by default. If boot times out, check
+  `avd_status`/`logcat` — the process may have exited (KVM missing, no disk space, wrong ABI).
+- **The lock screen can block snapshots**: if `snapshot` shows a PIN/pattern/lock screen, swipe up
+  and use `key {"key": "enter"}` or the lock-screen elements; headless launches usually boot
+  already unlocked when no lock is set.
+- **`uiautomator` dumps what is on screen**: offscreen list items are absent; scroll, then
+  snapshot. Animations mid-flight change bounds — wait and snapshot again.
+- **Destructive tools**: `avd_delete`, `avd_wipe` and `avd_edit` change the user's AVDs. Never
+  delete or wipe an AVD you did not create unless the user asked. `avd_wipe` refuses while running.
+- **One emulator per AVD**: `avd_start` fails for an already-running AVD; use `avd_status` first.
+- **Multiple emulators**: pass `avd` every time. `adb` serials look like `emulator-5554`.
+- **Text entry is ASCII** via `input text`; for unicode use the on-screen keyboard/clipboard via
+  the app, or a custom IME installed by the user.
+- **`sdk_install` and `sdk_list_packages` need network** and can be slow; `sdk_install` accepts
+  SDK licenses automatically. Do not run two `sdk_install` calls at once.
+- **Headless emulators still run a full Android system**: stop the ones you started (`avd_stop`)
+  when you are done so they do not keep CPU and RAM busy.
