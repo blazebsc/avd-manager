@@ -109,8 +109,8 @@ fn tools_list_exposes_the_full_tool_set() {
     let response = client.request(2, "tools/list", json!({}));
     let tools = response["result"]["tools"].as_array().expect("tools array");
     assert!(
-        tools.len() >= 60,
-        "expected at least 60 tools, got {}",
+        tools.len() >= 80,
+        "expected at least 80 tools, got {}",
         tools.len()
     );
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -155,6 +155,21 @@ fn tools_list_exposes_the_full_tool_set() {
         "sdk_bootstrap",
         "sdk_licenses",
         "quickstart",
+        "devices_list",
+        "adb_pair",
+        "adb_connect",
+        "adb_disconnect",
+        "adb_restart",
+        "device_battery",
+        "device_network",
+        "device_call",
+        "device_end_call",
+        "device_sms",
+        "files_list",
+        "read_file",
+        "delete_file",
+        "make_dir",
+        "apk_info",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }

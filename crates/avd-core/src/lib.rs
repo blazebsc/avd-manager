@@ -4,12 +4,14 @@
 //! `adb`, `sdkmanager`) and reads the plain-text AVD files, so it stays compatible with
 //! AVDs created by Android Studio.
 
+pub mod apk;
 pub mod avd;
 pub mod device;
 pub mod packages;
 pub mod sdk;
 pub mod setup;
 
+pub use apk::{ApkInfo, apk_info};
 pub use avd::{Avd, CreateAvd, LaunchOptions};
 pub use device::{BootInfo, RefTable, RunningEmulator, SnapNode, Snapshot, UiNode};
 pub use packages::{DeviceDef, Package, SystemImage};

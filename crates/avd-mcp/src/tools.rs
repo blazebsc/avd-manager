@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use avd_core::apk;
 use avd_core::avd::{self, CreateAvd, LaunchOptions};
 use avd_core::device::{self, RefTable, Snapshot};
 use avd_core::packages;
@@ -156,7 +157,7 @@ fn truncate(text: &str, max: usize) -> String {
 fn p_avd() -> Value {
     json!({
         "type": "string",
-        "description": "AVD name (from avd_list). Optional when exactly one emulator is running; defaults to $AVD_MCP_AVD if set."
+        "description": "Running AVD name (from avd_list) OR adb device serial (emulator-5554, a USB phone serial, or a Wi-Fi host:port from adb_connect). Optional when exactly one device is connected; defaults to $AVD_MCP_AVD if set."
     })
 }
 
@@ -386,6 +387,8 @@ pub fn tool_specs() -> Vec<Value> {
                 "package": {"type": "string", "description": "Restrict to this app's current pid."},
                 "lines": {"type": "integer", "description": "Number of trailing lines to read (default 100, max 5000)."},
                 "filter": {"type": "string", "description": "Only keep lines containing this text (case-insensitive)."},
+                "level": {"type": "string", "description": "Minimum log level: V, D, I, W, E or F (default V)."},
+                "tag": {"type": "string", "description": "Only keep lines whose tag contains this text (case-insensitive)."},
                 "clear": {"type": "boolean", "description": "Clear the buffer first (default false)."},
             }),
             &[],
@@ -953,6 +956,155 @@ pub fn tool_specs() -> Vec<Value> {
         ),
     );
 
+    // --- physical devices and wireless ADB
+    add(
+        "devices_list",
+        "List every device adb sees right now - running emulators (with their AVD name) and physical phones/tablets over USB or Wi-Fi - with serial, state, model, product and transport id. Returns JSON.",
+        schema(json!({}), &[]),
+    );
+    add(
+        "adb_pair",
+        "Pair with an Android phone's Wireless debugging pairing screen: `adb pair <address> <code>`. Use the host:port and 6-digit code shown under \"Pair device with pairing code\", then connect with adb_connect to the IP:port shown on the main Wireless debugging screen. Returns JSON.",
+        schema(
+            json!({
+                "address": {"type": "string", "description": "Pairing host:port shown on the phone's pairing dialog."},
+                "code": {"type": "string", "description": "Pairing code shown on the phone."},
+            }),
+            &["address", "code"],
+        ),
+    );
+    add(
+        "adb_connect",
+        "Connect to a phone over Wi-Fi / TCP (`adb connect host:port`), e.g. the IP address and port on the Wireless debugging screen, or an emulator/device exposed on TCP. Returns JSON.",
+        schema(
+            json!({ "address": {"type": "string", "description": "host:port, e.g. 192.168.1.42:37000."} }),
+            &["address"],
+        ),
+    );
+    add(
+        "adb_disconnect",
+        "Disconnect a Wi-Fi/TCP device (`adb disconnect <host:port>`), or every network device when no address is given. Returns JSON.",
+        schema(
+            json!({ "address": {"type": "string", "description": "Optional host:port to disconnect."} }),
+            &[],
+        ),
+    );
+    add(
+        "adb_restart",
+        "Restart the local adb server (`adb kill-server` then `adb start-server`), like Android Studio's Restart ADB. Returns JSON.",
+        schema(json!({}), &[]),
+    );
+
+    // --- emulator extended controls (battery, network, calls, SMS)
+    add(
+        "device_battery",
+        "Read the emulator's virtual battery (level 0-100, status, charging) and optionally change it: level and/or charging. Uses the emulator console. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "level": {"type": "integer", "description": "Battery level 0-100 to set (optional)."},
+                "charging": {"type": "boolean", "description": "true = charging, false = discharging (optional)."},
+            }),
+            &[],
+        ),
+    );
+    add(
+        "device_network",
+        "Read the emulator's network speed/latency and optionally shape it: profile = full, lte, hsdpa, umts, edge, gprs, gsm, hscsd or none, and/or latency_ms. Uses the emulator console (network speed/delay/status). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "profile": {"type": "string", "enum": ["full", "lte", "hsdpa", "umts", "edge", "gprs", "gsm", "hscsd", "none"]},
+                "latency_ms": {"type": "integer", "description": "Round-trip latency in milliseconds to apply (optional)."},
+            }),
+            &[],
+        ),
+    );
+    add(
+        "device_call",
+        "Simulate an incoming phone call to the emulator (`gsm call <number>`). Returns JSON.",
+        schema(
+            json!({ "avd": p_avd(), "number": {"type": "string", "description": "Caller number, digits with optional leading +."} }),
+            &["number"],
+        ),
+    );
+    add(
+        "device_end_call",
+        "Cancel a simulated incoming call (`gsm cancel <number>`). Returns JSON.",
+        schema(
+            json!({ "avd": p_avd(), "number": {"type": "string"} }),
+            &["number"],
+        ),
+    );
+    add(
+        "device_sms",
+        "Deliver a simulated SMS to the emulator (`sms send <number> <text>`). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "number": {"type": "string", "description": "Sender number, digits with optional leading +."},
+                "text": {"type": "string", "description": "Message body."},
+            }),
+            &["number", "text"],
+        ),
+    );
+
+    // --- device files and APK inspection
+    add(
+        "files_list",
+        "List a directory on the device (`ls -la`), e.g. /sdcard or /sdcard/Download, with name, kind (dir/file/link), size and mode. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "path": {"type": "string", "description": "Directory path on the device, e.g. /sdcard."},
+            }),
+            &["path"],
+        ),
+    );
+    add(
+        "read_file",
+        "Read a text file from the device (`cat`), capped at max_bytes (default 64 KB). Binary files are refused - use pull_file for those. Returns the file text.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "path": {"type": "string", "description": "File path on the device, e.g. /sdcard/Download/notes.txt."},
+                "max_bytes": {"type": "integer", "description": "Maximum bytes to return (default 65536, max 262144)."},
+            }),
+            &["path"],
+        ),
+    );
+    add(
+        "delete_file",
+        "Delete a file on the device (`rm -f`), or a directory tree with recursive=true (`rm -rf`). Refuses to delete / and /sdcard roots. Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "path": {"type": "string", "description": "File or directory path on the device."},
+                "recursive": {"type": "boolean", "description": "Delete directories recursively (default false)."},
+            }),
+            &["path"],
+        ),
+    );
+    add(
+        "make_dir",
+        "Create a directory on the device, including parents (`mkdir -p`). Returns JSON.",
+        schema(
+            json!({
+                "avd": p_avd(),
+                "path": {"type": "string", "description": "Directory path to create."},
+            }),
+            &["path"],
+        ),
+    );
+    add(
+        "apk_info",
+        "Inspect a local APK like Android Studio's APK Analyzer: package id, versionName/versionCode, min/target SDK, debuggable flag, permissions and file size (uses apkanalyzer from the SDK command-line tools). Works offline, no device needed. Returns JSON.",
+        schema(
+            json!({ "path": {"type": "string", "description": "Local path to an .apk file."} }),
+            &["path"],
+        ),
+    );
+
     tools
 }
 
@@ -1004,56 +1156,114 @@ pub fn required_args(name: &str) -> Option<&'static [&'static str]> {
         "device_info" | "app_foreground" | "double_tap" | "wait_idle" | "screen_record"
         | "crashes" => &[],
         "env_check" | "sdk_bootstrap" | "sdk_licenses" | "quickstart" => &[],
+        "devices_list" | "adb_restart" | "device_battery" | "device_network" | "adb_disconnect" => {
+            &[]
+        }
+        "adb_pair" => &["address", "code"],
+        "adb_connect" => &["address"],
+        "device_call" | "device_end_call" => &["number"],
+        "device_sms" => &["number", "text"],
+        "files_list" | "read_file" | "delete_file" | "make_dir" | "apk_info" => &["path"],
         _ => return None,
     })
 }
 
 // ---------------------------------------------------------------- device resolution
 
-fn running_list_text(sdk: &Sdk) -> String {
+fn available_devices_text(sdk: &Sdk) -> String {
     let running = device::running_emulators(sdk);
-    if running.is_empty() {
-        "none are running".to_string()
+    let devices = device::adb_devices_long(sdk).unwrap_or_default();
+    let mut parts: Vec<String> = running
+        .iter()
+        .map(|r| format!("{} ({})", r.avd, r.serial))
+        .collect();
+    for d in &devices {
+        if d.kind == "emulator" {
+            continue;
+        }
+        parts.push(format!(
+            "{} [{} {}, {}]",
+            d.serial,
+            d.kind,
+            d.model.clone().unwrap_or_else(|| "unknown model".into()),
+            d.state
+        ));
+    }
+    if parts.is_empty() {
+        "none are connected".to_string()
     } else {
-        let names: Vec<String> = running
-            .iter()
-            .map(|r| format!("{} ({})", r.avd, r.serial))
-            .collect();
-        format!("running: {}", names.join(", "))
+        format!("available: {}", parts.join(", "))
     }
 }
 
+/// Resolve the device a tool should act on. `avd` may be a running AVD name or any adb serial
+/// (emulator, USB phone, or Wi-Fi `host:port`). With no argument, the single ready device is used.
 fn resolve_device(host: &mut Host, args: &Value) -> Result<(Sdk, String, String), String> {
     let sdk = host.sdk()?;
     let running = device::running_emulators(&sdk);
-    if let Some(name) = arg_str(args, "avd")
+    let devices = device::adb_devices_long(&sdk).unwrap_or_default();
+    let explicit = arg_str(args, "avd")
         .map(str::trim)
         .filter(|v| !v.is_empty())
-    {
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("AVD_MCP_AVD")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
+    if let Some(name) = explicit {
         if let Some(r) = running.iter().find(|r| r.avd == name) {
-            return Ok((sdk.clone(), name.to_string(), r.serial.clone()));
+            return Ok((sdk.clone(), name, r.serial.clone()));
+        }
+        if let Some(d) = devices.iter().find(|d| d.serial == name) {
+            if d.state != "device" {
+                return Err(format!(
+                    "device {name} is {}, not ready (authorize USB debugging on the phone or reconnect it)",
+                    d.state
+                ));
+            }
+            let key = running
+                .iter()
+                .find(|r| r.serial == name)
+                .map(|r| r.avd.clone())
+                .unwrap_or_else(|| name.clone());
+            return Ok((sdk.clone(), key, d.serial.clone()));
         }
         return Err(format!(
-            "AVD \"{name}\" is not running ({})",
-            running_list_text(&sdk)
+            "no running emulator named \"{name}\" and no adb device with serial \"{name}\" ({})",
+            available_devices_text(&sdk)
         ));
     }
-    if let Ok(name) = std::env::var("AVD_MCP_AVD")
-        && !name.trim().is_empty()
-        && let Some(r) = running.iter().find(|r| r.avd == name.trim())
-    {
-        return Ok((sdk.clone(), name.trim().to_string(), r.serial.clone()));
-    }
-    match running.as_slice() {
-        [] => Err(format!(
-            "no emulator is running ({}). Start one with avd_start, or list AVDs with avd_list.",
-            running_list_text(&sdk)
-        )),
-        [one] => Ok((sdk.clone(), one.avd.clone(), one.serial.clone())),
+    let online: Vec<&device::AdbDeviceInfo> =
+        devices.iter().filter(|d| d.state == "device").collect();
+    match online.as_slice() {
+        [] => {
+            let attached: Vec<String> = devices
+                .iter()
+                .map(|d| format!("{} ({})", d.serial, d.state))
+                .collect();
+            if attached.is_empty() {
+                Err("no emulator or device is connected. Start an AVD with avd_start, or connect a phone with adb_connect/adb_pair.".into())
+            } else {
+                Err(format!(
+                    "no device is ready (attached: {}). Authorize USB debugging on the phone or restart the connection.",
+                    attached.join(", ")
+                ))
+            }
+        }
+        [only] => {
+            let key = running
+                .iter()
+                .find(|r| r.serial == only.serial)
+                .map(|r| r.avd.clone())
+                .unwrap_or_else(|| only.serial.clone());
+            Ok((sdk.clone(), key, only.serial.clone()))
+        }
         many => Err(format!(
-            "several emulators are running; pass \"avd\": {}",
+            "several devices are connected ({}); pass \"avd\" with an AVD name or serial",
             many.iter()
-                .map(|r| r.avd.as_str())
+                .map(|d| d.serial.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -1479,6 +1689,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
         "avd_status" => {
             let sdk = host.sdk()?;
             let running = device::running_emulators(&sdk);
+            let devices = device::adb_devices_long(&sdk).unwrap_or_default();
             if let Some(name) = arg_str(args, "avd")
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
@@ -1498,6 +1709,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                     return Ok(Outcome::json(json!({
                         "schema": 1,
                         "avd": name,
+                        "kind": "emulator",
                         "running": true,
                         "serial": r.serial,
                         "booted": booted,
@@ -1505,20 +1717,67 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                         "screen": screen.map(|(w, h)| json!([w, h])),
                     })));
                 }
+                if let Some(d) = devices.iter().find(|d| d.serial == name) {
+                    let ready = d.state == "device";
+                    let booted = ready && device::is_booted(&sdk, &d.serial);
+                    let foreground = if booted {
+                        device::foreground_component(&sdk, &d.serial)
+                    } else {
+                        None
+                    };
+                    let screen = if booted {
+                        device::screen_size(&sdk, &d.serial).ok()
+                    } else {
+                        None
+                    };
+                    let info = if booted {
+                        device::system_info(&sdk, &d.serial).ok()
+                    } else {
+                        None
+                    };
+                    return Ok(Outcome::json(json!({
+                        "schema": 1,
+                        "avd": name,
+                        "device": d,
+                        "kind": d.kind,
+                        "running": ready,
+                        "serial": d.serial,
+                        "state": d.state,
+                        "booted": booted,
+                        "foreground": foreground,
+                        "screen": screen.map(|(w, h)| json!([w, h])),
+                        "info": info,
+                    })));
+                }
                 if !avd::list_avds(&sdk.avd_home).iter().any(|a| a.name == name) {
-                    return Err(format!("no AVD named \"{name}\" (see avd_list)"));
+                    return Err(format!(
+                        "no AVD named \"{name}\" and no adb device with serial \"{name}\" (see avd_list or devices_list)"
+                    ));
                 }
                 return Ok(Outcome::json(
                     json!({ "schema": 1, "avd": name, "running": false, "booted": false }),
                 ));
             }
-            let adb_devices = device::adb_devices(&sdk).unwrap_or_default();
+            let detailed: Vec<Value> = devices
+                .iter()
+                .map(|d| {
+                    let avd_name = running
+                        .iter()
+                        .find(|r| r.serial == d.serial)
+                        .map(|r| r.avd.clone());
+                    let mut v = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
+                    if let Some(object) = v.as_object_mut() {
+                        object.insert("avd".into(), json!(avd_name));
+                    }
+                    v
+                })
+                .collect();
             Ok(Outcome::json(json!({
                 "schema": 1,
                 "sdk_root": sdk.root.display().to_string(),
                 "avd_home": sdk.avd_home.display().to_string(),
                 "running": running,
-                "adb_devices": adb_devices,
+                "adb_devices": detailed,
             })))
         }
 
@@ -1687,7 +1946,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
             let package = arg_str(args, "package").map(str::to_string);
             let lines = opt_u64(args, "lines", 100) as usize;
             let filter = arg_str(args, "filter");
-            let text = device::logcat(
+            let mut text = device::logcat(
                 &sdk,
                 &serial,
                 package.as_deref(),
@@ -1695,6 +1954,51 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 filter,
                 opt_bool(args, "clear", false),
             )?;
+            let level = arg_str(args, "level").map(str::to_uppercase);
+            let tag = arg_str(args, "tag").map(str::to_lowercase);
+            if level.is_some() || tag.is_some() {
+                let rank = |c: char| match c {
+                    'V' => 0,
+                    'D' => 1,
+                    'I' => 2,
+                    'W' => 3,
+                    'E' => 4,
+                    'F' => 5,
+                    'S' => 6,
+                    _ => 0,
+                };
+                let minimum = level
+                    .as_deref()
+                    .and_then(|value| value.chars().next())
+                    .map(rank)
+                    .unwrap_or(0);
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|line| {
+                        let mut fields = line.split_whitespace();
+                        let _date = fields.next();
+                        let _time = fields.next();
+                        let _pid = fields.next();
+                        let _tid = fields.next();
+                        let line_level = fields
+                            .next()
+                            .and_then(|value| value.chars().next())
+                            .map(rank)
+                            .unwrap_or(0);
+                        let line_tag = fields.next().unwrap_or("").to_lowercase();
+                        let level_ok = level.is_none() || line_level >= minimum;
+                        let tag_ok = tag
+                            .as_deref()
+                            .is_none_or(|wanted| line_tag.contains(wanted));
+                        level_ok && tag_ok
+                    })
+                    .collect();
+                text = if kept.is_empty() {
+                    "(no logcat lines match the level/tag filters)".to_string()
+                } else {
+                    kept.join("\n")
+                };
+            }
             Ok(Outcome::text(text))
         }
         "push_file" => {
@@ -2467,6 +2771,191 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 )),
             }
         }
+        "devices_list" => {
+            let sdk = host.sdk()?;
+            let running = device::running_emulators(&sdk);
+            let devices = device::adb_devices_long(&sdk)?;
+            let list: Vec<Value> = devices
+                .iter()
+                .map(|d| {
+                    let avd_name = running
+                        .iter()
+                        .find(|r| r.serial == d.serial)
+                        .map(|r| r.avd.clone());
+                    let mut v = serde_json::to_value(d).unwrap_or_else(|_| json!({}));
+                    if let Some(object) = v.as_object_mut() {
+                        object.insert("avd".into(), json!(avd_name));
+                    }
+                    v
+                })
+                .collect();
+            Ok(Outcome::json(json!({
+                "schema": 1, "count": list.len(), "devices": list,
+            })))
+        }
+        "adb_pair" => {
+            let sdk = host.sdk()?;
+            let address = req_str(args, "address")?;
+            let code = req_str(args, "code")?;
+            let output = device::adb_pair(&sdk, &address, &code)?;
+            Ok(Outcome::with_json(
+                format!("Paired with {address}"),
+                json!({
+                    "schema": 1,
+                    "paired": true,
+                    "address": address,
+                    "output": output,
+                    "note": "Pairing used the pairing port/code. Now run adb_connect with the IP address and port shown on the main Wireless debugging screen.",
+                }),
+            ))
+        }
+        "adb_connect" => {
+            let sdk = host.sdk()?;
+            let address = req_str(args, "address")?;
+            let output = device::adb_connect(&sdk, &address)?;
+            Ok(Outcome::with_json(
+                format!("Connected to {address}"),
+                json!({ "schema": 1, "connected": true, "address": address, "output": output }),
+            ))
+        }
+        "adb_disconnect" => {
+            let sdk = host.sdk()?;
+            let address = arg_str(args, "address")
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string);
+            let output = device::adb_disconnect(&sdk, address.as_deref())?;
+            Ok(Outcome::with_json(
+                format!(
+                    "Disconnected {}",
+                    address.as_deref().unwrap_or("all network devices")
+                ),
+                json!({ "schema": 1, "address": address, "output": output }),
+            ))
+        }
+        "adb_restart" => {
+            let sdk = host.sdk()?;
+            let output = device::adb_restart(&sdk)?;
+            Ok(Outcome::with_json(
+                "Restarted the adb server",
+                json!({ "schema": 1, "restarted": true, "output": output }),
+            ))
+        }
+        "device_battery" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let level = opt_u32(args, "level");
+            let charging = args.get("charging").and_then(Value::as_bool);
+            let applied = if level.is_some() || charging.is_some() {
+                device::set_battery(&sdk, &serial, level, charging)?
+            } else {
+                Vec::new()
+            };
+            let info = device::system_info(&sdk, &serial)?;
+            let status = info.battery_status;
+            let charging_now = matches!(status, Some(2) | Some(5));
+            Ok(Outcome::json(json!({
+                "schema": 1,
+                "serial": serial,
+                "level": info.battery_level,
+                "status": status,
+                "charging": charging_now,
+                "applied": applied,
+            })))
+        }
+        "device_network" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let profile = arg_str(args, "profile").map(str::to_string);
+            let latency = opt_u32(args, "latency_ms");
+            let applied = if profile.is_some() || latency.is_some() {
+                device::set_network(&sdk, &serial, profile.as_deref(), latency)?
+            } else {
+                Vec::new()
+            };
+            let status = device::network_status(&sdk, &serial)?;
+            Ok(Outcome::json(json!({
+                "schema": 1,
+                "serial": serial,
+                "applied": applied,
+                "status": status,
+            })))
+        }
+        "device_call" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let number = req_str(args, "number")?;
+            let output = device::gsm_call(&sdk, &serial, &number)?;
+            Ok(Outcome::with_json(
+                format!("Incoming call from {number}"),
+                json!({ "schema": 1, "called": number, "output": output }),
+            ))
+        }
+        "device_end_call" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let number = req_str(args, "number")?;
+            let output = device::gsm_cancel(&sdk, &serial, &number)?;
+            Ok(Outcome::with_json(
+                format!("Ended call from {number}"),
+                json!({ "schema": 1, "ended": number, "output": output }),
+            ))
+        }
+        "device_sms" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let number = req_str(args, "number")?;
+            let text = req_str(args, "text")?;
+            let output = device::sms_send(&sdk, &serial, &number, &text)?;
+            Ok(Outcome::with_json(
+                format!("Sent SMS from {number}"),
+                json!({ "schema": 1, "number": number, "text": text, "output": output }),
+            ))
+        }
+        "files_list" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let path = req_str(args, "path")?;
+            let entries = device::list_files(&sdk, &serial, &path)?;
+            Ok(Outcome::json(json!({
+                "schema": 1, "path": path, "count": entries.len(), "entries": entries,
+            })))
+        }
+        "read_file" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let path = req_str(args, "path")?;
+            let max_bytes = opt_u64(args, "max_bytes", 65_536).clamp(1, 262_144) as usize;
+            let (text, truncated) = device::read_remote_text(&sdk, &serial, &path, max_bytes)?;
+            Ok(Outcome::text(if truncated {
+                format!(
+                    "{text}\\n… (truncated at {max_bytes} bytes; use pull_file for the whole file)"
+                )
+            } else {
+                text
+            }))
+        }
+        "delete_file" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let path = req_str(args, "path")?;
+            let recursive = opt_bool(args, "recursive", false);
+            let output = device::delete_remote(&sdk, &serial, &path, recursive)?;
+            Ok(Outcome::with_json(
+                output.clone(),
+                json!({ "schema": 1, "deleted": path, "recursive": recursive, "output": output }),
+            ))
+        }
+        "make_dir" => {
+            let (sdk, _avd, serial) = resolve_device(host, args)?;
+            let path = req_str(args, "path")?;
+            let output = device::make_dir(&sdk, &serial, &path)?;
+            Ok(Outcome::with_json(
+                output.clone(),
+                json!({ "schema": 1, "created": path, "output": output }),
+            ))
+        }
+        "apk_info" => {
+            let path = req_path(args, "path")?;
+            let info = apk::apk_info(&path)?;
+            let mut value = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("schema".into(), json!(1));
+            }
+            Ok(Outcome::json(value))
+        }
         "batch" => dispatch_batch(host, args),
         other => Err(format!(
             "unknown tool \"{other}\" (call tools/list for available tools)"
@@ -2640,7 +3129,7 @@ mod tests {
     fn tool_specs_are_well_formed() {
         let specs = tool_specs();
         assert!(
-            specs.len() >= 60,
+            specs.len() >= 80,
             "expected a full tool set, got {}",
             specs.len()
         );

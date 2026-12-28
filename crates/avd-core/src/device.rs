@@ -2250,3 +2250,523 @@ mod extra_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------- adb devices (detailed) and wireless adb
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AdbDeviceInfo {
+    pub serial: String,
+    pub state: String,
+    /// `emulator`, `network` (host:port) or `usb`.
+    pub kind: String,
+    pub model: Option<String>,
+    pub product: Option<String>,
+    pub device: Option<String>,
+    pub transport_id: Option<String>,
+}
+
+/// Parse `adb devices -l` (the long form adds `model:... product:... device:... transport_id:...`).
+pub fn parse_adb_devices_long(output: &str) -> Vec<AdbDeviceInfo> {
+    let mut devices = Vec::new();
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(serial) = tokens.next() else {
+            continue;
+        };
+        let Some(state) = tokens.next() else { continue };
+        let mut model = None;
+        let mut product = None;
+        let mut device_name = None;
+        let mut transport_id = None;
+        for token in tokens {
+            if let Some((key, value)) = token.split_once(':') {
+                match key {
+                    "model" => model = Some(value.to_string()),
+                    "product" => product = Some(value.to_string()),
+                    "device" => device_name = Some(value.to_string()),
+                    "transport_id" => transport_id = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        let kind = if serial.starts_with("emulator-") {
+            "emulator"
+        } else if serial.contains(':') {
+            "network"
+        } else {
+            "usb"
+        };
+        devices.push(AdbDeviceInfo {
+            serial: serial.to_string(),
+            state: state.to_string(),
+            kind: kind.to_string(),
+            model,
+            product,
+            device: device_name,
+            transport_id,
+        });
+    }
+    devices
+}
+
+pub fn adb_devices_long(sdk: &Sdk) -> Result<Vec<AdbDeviceInfo>, String> {
+    let output = sdk.run(sdk.adb()?, &["devices", "-l"])?;
+    Ok(parse_adb_devices_long(&output))
+}
+
+fn valid_adb_address(address: &str) -> bool {
+    let address = address.trim();
+    !address.is_empty()
+        && !address.starts_with('-')
+        && address
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']'))
+}
+
+fn has_adb_failure(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("failed")
+        || lower.contains("unable")
+        || lower.contains("cannot")
+        || lower.contains("error")
+        || lower.contains("refused")
+}
+
+/// Pair with a phone's Wireless debugging pairing screen: `adb pair <host:port> <code>`.
+pub fn adb_pair(sdk: &Sdk, address: &str, code: &str) -> Result<String, String> {
+    let address = address.trim();
+    let code = code.trim();
+    if !valid_adb_address(address) {
+        return Err(
+            "pairing address must look like host:port (from the phone's Wireless debugging screen)"
+                .into(),
+        );
+    }
+    if code.is_empty()
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("pairing code must be letters and digits".into());
+    }
+    let output = sdk.run(sdk.adb()?, &["pair", address, code])?;
+    if has_adb_failure(&output) {
+        return Err(format!("adb pair failed: {output}"));
+    }
+    Ok(output)
+}
+
+/// Connect to a phone over Wi-Fi / TCP: `adb connect <host:port>`. Also works for reconnecting.
+pub fn adb_connect(sdk: &Sdk, address: &str) -> Result<String, String> {
+    let address = address.trim();
+    if !valid_adb_address(address) {
+        return Err("address must look like host:port".into());
+    }
+    let output = sdk.run(sdk.adb()?, &["connect", address])?;
+    if has_adb_failure(&output) {
+        return Err(format!("adb connect failed: {output}"));
+    }
+    Ok(output)
+}
+
+/// Disconnect one network device (`adb disconnect <address>`) or every network device.
+pub fn adb_disconnect(sdk: &Sdk, address: Option<&str>) -> Result<String, String> {
+    match address.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(address) => {
+            if !valid_adb_address(address) {
+                return Err("address must look like host:port".into());
+            }
+            sdk.run(sdk.adb()?, &["disconnect", address])
+        }
+        None => sdk.run(sdk.adb()?, &["disconnect"]),
+    }
+}
+
+/// Restart the local adb server (`adb kill-server` then `adb start-server`).
+pub fn adb_restart(sdk: &Sdk) -> Result<String, String> {
+    let adb = sdk.adb()?;
+    let _ = sdk.run(adb, &["kill-server"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let output = sdk.run(adb, &["start-server"])?;
+    Ok(output)
+}
+
+fn valid_phone_number(number: &str) -> bool {
+    let number = number.trim();
+    !number.is_empty()
+        && !number.starts_with('-')
+        && number.chars().all(|c| c.is_ascii_digit() || c == '+')
+}
+
+/// Emulator virtual battery: set the charge level (0-100) and/or charging state.
+pub fn set_battery(
+    sdk: &Sdk,
+    serial: &str,
+    level: Option<u32>,
+    charging: Option<bool>,
+) -> Result<Vec<String>, String> {
+    if level.is_none() && charging.is_none() {
+        return Err("pass a battery level and/or charging state".into());
+    }
+    let mut outputs = Vec::new();
+    if let Some(level) = level {
+        if level > 100 {
+            return Err("battery level must be between 0 and 100".into());
+        }
+        outputs.push(emu_command(
+            sdk,
+            serial,
+            &["power".into(), "capacity".into(), level.to_string()],
+        )?);
+    }
+    if let Some(charging) = charging {
+        outputs.push(emu_command(
+            sdk,
+            serial,
+            &[
+                "power".into(),
+                "status".into(),
+                if charging { "charging" } else { "discharging" }.into(),
+            ],
+        )?);
+    }
+    Ok(outputs)
+}
+
+/// Emulator network shaping: a named profile (`full`, `lte`, `hsdpa`, `umts`, `edge`, `gprs`, `gsm`,
+/// `hscsd`, `none`) applies both speed and latency; `latency_ms` overrides the delay.
+pub fn set_network(
+    sdk: &Sdk,
+    serial: &str,
+    profile: Option<&str>,
+    latency_ms: Option<u32>,
+) -> Result<Vec<String>, String> {
+    if profile.is_none() && latency_ms.is_none() {
+        return Err("pass a network profile and/or latency_ms".into());
+    }
+    let mut outputs = Vec::new();
+    if let Some(profile) = profile {
+        let profile = profile.trim().to_ascii_lowercase();
+        let allowed = [
+            "full", "lte", "hsdpa", "umts", "edge", "gprs", "gsm", "hscsd", "none",
+        ];
+        if !allowed.contains(&profile.as_str()) {
+            return Err(format!(
+                "unknown network profile \"{profile}\" (use {})",
+                allowed.join(", ")
+            ));
+        }
+        let speed = if profile == "none" {
+            "gsm"
+        } else {
+            profile.as_str()
+        };
+        outputs.push(emu_command(
+            sdk,
+            serial,
+            &["network".into(), "speed".into(), speed.to_string()],
+        )?);
+        let delay = if profile == "full" || profile == "none" {
+            "none"
+        } else {
+            profile.as_str()
+        };
+        outputs.push(emu_command(
+            sdk,
+            serial,
+            &["network".into(), "delay".into(), delay.to_string()],
+        )?);
+    }
+    if let Some(latency) = latency_ms {
+        if latency > 60_000 {
+            return Err("latency_ms must be at most 60000".into());
+        }
+        outputs.push(emu_command(
+            sdk,
+            serial,
+            &["network".into(), "delay".into(), latency.to_string()],
+        )?);
+    }
+    Ok(outputs)
+}
+
+pub fn network_status(sdk: &Sdk, serial: &str) -> Result<String, String> {
+    emu_command(sdk, serial, &["network".into(), "status".into()])
+}
+
+/// Simulate an incoming phone call on the emulator (`gsm call <number>`).
+pub fn gsm_call(sdk: &Sdk, serial: &str, number: &str) -> Result<String, String> {
+    if !valid_phone_number(number) {
+        return Err("number must contain digits and an optional leading +".into());
+    }
+    emu_command(
+        sdk,
+        serial,
+        &["gsm".into(), "call".into(), number.trim().into()],
+    )
+}
+
+pub fn gsm_cancel(sdk: &Sdk, serial: &str, number: &str) -> Result<String, String> {
+    if !valid_phone_number(number) {
+        return Err("number must contain digits and an optional leading +".into());
+    }
+    emu_command(
+        sdk,
+        serial,
+        &["gsm".into(), "cancel".into(), number.trim().into()],
+    )
+}
+
+/// Deliver an SMS to the emulator (`sms send <number> <message>`).
+pub fn sms_send(sdk: &Sdk, serial: &str, number: &str, text: &str) -> Result<String, String> {
+    if !valid_phone_number(number) {
+        return Err("number must contain digits and an optional leading +".into());
+    }
+    if text.trim().is_empty() || text.contains('\n') || text.contains('\r') {
+        return Err("message text is empty or contains a newline".into());
+    }
+    emu_command(
+        sdk,
+        serial,
+        &[
+            "sms".into(),
+            "send".into(),
+            number.trim().into(),
+            text.to_string(),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------- device files
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FileEntry {
+    pub name: String,
+    /// `dir`, `file`, `link`, `device`, `fifo` or `socket`.
+    pub kind: String,
+    pub size: u64,
+    pub mode: String,
+}
+
+/// Single-quote a value for the device's `sh`.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn valid_remote_path(path: &str) -> Result<&str, String> {
+    let path = path.trim();
+    if path.is_empty() || path.contains('\n') || path.contains('\r') {
+        return Err("path is empty or contains a newline".into());
+    }
+    Ok(path)
+}
+
+/// Parse one toybox `ls -la` line: `mode links owner group size date time name...`.
+pub fn parse_ls_line(line: &str) -> Option<FileEntry> {
+    let line = line.trim_end();
+    if line.is_empty() || line.starts_with("total ") {
+        return None;
+    }
+    let mut tokens = line.split_whitespace();
+    let mode = tokens.next()?;
+    let kind = match mode.chars().next()? {
+        'd' => "dir",
+        'l' => "link",
+        '-' => "file",
+        'c' | 'b' => "device",
+        'p' => "fifo",
+        's' => "socket",
+        _ => return None,
+    };
+    let _links = tokens.next()?;
+    let _owner = tokens.next()?;
+    let _group = tokens.next()?;
+    let rest: Vec<&str> = tokens.collect();
+    if rest.len() < 4 {
+        return None;
+    }
+    let size: u64 = rest[0].parse().ok()?;
+    // rest[1] is the date, rest[2] the time; the name starts at rest[3].
+    let name = rest[3..].join(" ");
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(FileEntry {
+        name,
+        kind: kind.to_string(),
+        size,
+        mode: mode.to_string(),
+    })
+}
+
+/// List a directory on the device (`ls -la`), hiding `.` and `..`.
+pub fn list_files(sdk: &Sdk, serial: &str, path: &str) -> Result<Vec<FileEntry>, String> {
+    let path = valid_remote_path(path)?;
+    let output = adb_shell_line(sdk, serial, &format!("ls -la {}", shell_quote(path)))?;
+    let entries: Vec<FileEntry> = output.lines().filter_map(parse_ls_line).collect();
+    if entries.is_empty() && !output.trim().is_empty() {
+        return Err(format!("ls {path}: {}", output.trim()));
+    }
+    Ok(entries)
+}
+
+/// Read a text file from the device (`cat`), capped at `max_bytes` (binary files are refused).
+pub fn read_remote_text(
+    sdk: &Sdk,
+    serial: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    let path = valid_remote_path(path)?;
+    let max_bytes = max_bytes.clamp(1, 262_144);
+    let command = format!("cat {}", shell_quote(path));
+    let bytes = adb_exec_out(sdk, serial, &[command.as_str()])?;
+    if bytes.is_empty() {
+        return Ok((String::new(), false));
+    }
+    if bytes.iter().take(max_bytes).any(|b| *b == 0) {
+        return Err(format!(
+            "{path} looks like a binary file; use pull_file to copy it"
+        ));
+    }
+    let truncated = bytes.len() > max_bytes;
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    Ok((String::from_utf8_lossy(slice).into_owned(), truncated))
+}
+
+/// Delete a file (or a directory tree with `recursive`).
+pub fn delete_remote(
+    sdk: &Sdk,
+    serial: &str,
+    path: &str,
+    recursive: bool,
+) -> Result<String, String> {
+    let path = valid_remote_path(path)?;
+    if path == "/" || path == "/sdcard" || path == "/storage/emulated/0" {
+        return Err(format!("refusing to delete {path}"));
+    }
+    let flags = if recursive { "-rf" } else { "-f" };
+    let output = adb_shell_line(sdk, serial, &format!("rm {flags} -- {}", shell_quote(path)))?;
+    if !output.trim().is_empty() && output.to_lowercase().contains("no such") {
+        return Err(format!("rm {path}: {}", output.trim()));
+    }
+    Ok(format!(
+        "Deleted {path}{}",
+        if recursive { " (recursive)" } else { "" }
+    ))
+}
+
+/// Create a directory (including parents) on the device.
+pub fn make_dir(sdk: &Sdk, serial: &str, path: &str) -> Result<String, String> {
+    let path = valid_remote_path(path)?;
+    let output = adb_shell_line(sdk, serial, &format!("mkdir -p -- {}", shell_quote(path)))?;
+    if !output.trim().is_empty() && output.to_lowercase().contains("no such") {
+        return Err(format!("mkdir {path}: {}", output.trim()));
+    }
+    Ok(format!("Created {path}"))
+}
+
+#[cfg(test)]
+mod extra_tests2 {
+    use super::*;
+
+    #[test]
+    fn parses_long_adb_device_listing_with_kinds() {
+        let out = "List of devices attached\n\
+emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:4\n\
+192.168.1.42:37000     device product:husky model:Pixel_8_Pro device:husky transport_id:7\n\
+R58M123ABC             unauthorized usb:1-1 transport_id:8\n\
+\n";
+        let devices = parse_adb_devices_long(out);
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].kind, "emulator");
+        assert_eq!(devices[0].model.as_deref(), Some("sdk_gphone64_x86_64"));
+        assert_eq!(devices[0].state, "device");
+        assert_eq!(devices[1].kind, "network");
+        assert_eq!(devices[1].serial, "192.168.1.42:37000");
+        assert_eq!(devices[1].model.as_deref(), Some("Pixel_8_Pro"));
+        assert_eq!(devices[2].kind, "usb");
+        assert_eq!(devices[2].state, "unauthorized");
+        assert_eq!(devices[2].model, None);
+    }
+
+    #[test]
+    fn validates_wireless_addresses_and_numbers() {
+        assert!(valid_adb_address("192.168.1.42:37000"));
+        assert!(valid_adb_address("phone.local:5555"));
+        assert!(valid_adb_address("[fe80::1]:5555"));
+        assert!(!valid_adb_address(""));
+        assert!(!valid_adb_address("-s"));
+        assert!(!valid_adb_address("host name:5555"));
+        assert!(valid_phone_number("+61412345678"));
+        assert!(valid_phone_number("5551234"));
+        assert!(!valid_phone_number("555 1234"));
+        assert!(!valid_phone_number("-123"));
+        assert!(!valid_phone_number(""));
+    }
+
+    #[test]
+    fn parses_ls_lines_and_quotes_paths() {
+        let line = "-rw-rw---- 1 u0_a180 media_rw 1234 2026-12-29 07:20 my file.txt";
+        let entry = parse_ls_line(line).unwrap();
+        assert_eq!(entry.name, "my file.txt");
+        assert_eq!(entry.kind, "file");
+        assert_eq!(entry.size, 1234);
+        assert_eq!(entry.mode, "-rw-rw----");
+        let dir =
+            parse_ls_line("drwxrwx--x 2 root sdcard_rw 4096 2026-12-29 07:20 Download").unwrap();
+        assert_eq!(dir.kind, "dir");
+        assert_eq!(dir.name, "Download");
+        let link = parse_ls_line(
+            "lrwxrwxrwx 1 root root 21 2026-12-29 07:20 sdcard -> /storage/self/primary",
+        )
+        .unwrap();
+        assert_eq!(link.kind, "link");
+        assert_eq!(link.name, "sdcard -> /storage/self/primary");
+        assert!(parse_ls_line("total 8").is_none());
+        assert!(parse_ls_line("").is_none());
+        assert!(parse_ls_line(".\n..").is_none());
+        assert!(parse_ls_line("drwx------ 2 root root 4096 2026-12-29 07:20 .").is_none());
+        assert_eq!(shell_quote("/sdcard/a b.txt"), "'/sdcard/a b.txt'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn validates_console_wrappers_before_touching_adb() {
+        let tmp = std::env::temp_dir().join(format!("avd-core-net-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sdk = Sdk::partial(&tmp);
+        assert!(sdk.is_none());
+        // Validation errors must not need a device at all.
+        let sdk = Sdk {
+            root: tmp.clone(),
+            emulator: tmp.join("emulator/emulator"),
+            avdmanager: None,
+            sdkmanager: None,
+            adb: None,
+            avd_home: tmp.join("avd"),
+        };
+        assert!(
+            set_network(&sdk, "x", Some("warp"), None)
+                .unwrap_err()
+                .contains("unknown network profile")
+        );
+        assert!(set_network(&sdk, "x", None, None).is_err());
+        assert!(
+            set_battery(&sdk, "x", Some(101), None)
+                .unwrap_err()
+                .contains("between 0 and 100")
+        );
+        assert!(gsm_call(&sdk, "x", "abc").is_err());
+        assert!(sms_send(&sdk, "x", "5551234", "").is_err());
+        assert!(
+            delete_remote(&sdk, "x", "/", true)
+                .unwrap_err()
+                .contains("refusing")
+        );
+    }
+}

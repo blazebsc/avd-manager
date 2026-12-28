@@ -11,16 +11,17 @@ use rune_kit::{
 };
 
 use avd_core::avd::Avd;
-use avd_core::device::RunningEmulator;
+use avd_core::device::{AdbDeviceInfo, RunningEmulator};
 use avd_core::packages;
 
 use crate::{
     ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, State,
-    cancel_install, cancel_setup, close_control, close_form, close_packages, close_selects,
-    control_command, control_key, control_scroll, map_pointer, open_control, open_create,
-    open_edit, open_packages, reload_packages, request_action, request_refresh, send_control_text,
-    set_device_choice, set_image_choice, start_install, start_setup, submit_form,
-    toggle_device_open, toggle_image_open,
+    cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
+    close_selects, control_command, control_key, control_rotate, control_screenshot,
+    control_scroll, map_pointer, open_control, open_create, open_edit, open_packages, open_pair,
+    reload_packages, request_action, request_refresh, send_control_text, set_device_choice,
+    set_image_choice, start_install, start_setup, submit_form, submit_pair, toggle_device_open,
+    toggle_image_open,
 };
 
 pub const SDK_MISSING: &str = "Android SDK not found. Set ANDROID_HOME to an SDK folder that has \
@@ -49,6 +50,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     confirm_dialog(s, &k, &mut layer);
     form_dialog(s, &k, &mut layer);
     packages_dialog(s, &k, &mut layer);
+    pair_dialog(s, &k, &mut layer);
     form_select_overlays(s, &k, &mut layer);
     toast_layer(s, &k, &mut layer);
     rune_kit::root(body, layer)
@@ -116,6 +118,14 @@ fn header(s: &State, k: &Kit, subtitle: &str) -> El {
                 .on_press(|s: &mut State| request_refresh(s))
                 .build(k)
                 .key("refresh"),
+        )
+        .child(
+            Button::new("Connect device…")
+                .variant(ButtonVariant::Ghost)
+                .help("Pair with Wireless debugging or connect to a phone over Wi-Fi (adb connect)")
+                .on_press(|s: &mut State| open_pair(s))
+                .build(k)
+                .key("open-pair"),
         )
         .child(
             Button::new("SDK packages")
@@ -197,13 +207,60 @@ fn content(s: &State, k: &Kit) -> El {
                 .iter()
                 .map(|a| avd_row(a, running.get(a.name.as_str()).copied(), k))
                 .collect();
+            let physical: Vec<&AdbDeviceInfo> =
+                data.adb.iter().filter(|d| d.kind != "emulator").collect();
+            let mut list = col()
+                .key("avd-list")
+                .w_full()
+                .px(28.0)
+                .py(18.0)
+                .gap(10.0)
+                .child(col().w_full().gap(10.0).children(rows));
+            if !physical.is_empty() {
+                list = list
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .pt(10.0)
+                            .child(
+                                text("Physical devices")
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} connected",
+                                    physical.len()
+                                ))
+                                .font(k.ty.text_xsmall)
+                                .color(k.c.text_faint),
+                            )
+                            .child(spacer())
+                            .child(
+                                Button::new("Pair / Connect…")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(|s: &mut State| open_pair(s))
+                                    .build(k)
+                                    .key("open-pair-list"),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("physical-list")
+                            .w_full()
+                            .gap(10.0)
+                            .children(physical.iter().map(|d| physical_row(d, k))),
+                    );
+            }
             col()
                 .key("list-viewport")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(col().key("avd-list").w_full().px(28.0).py(18.0).gap(10.0).children(rows))
+                .child(list)
         }
     }
 }
@@ -571,8 +628,22 @@ fn control_key_button(label: &str, key: &'static str, element_key: &'static str,
         .grow(1.0)
 }
 
+fn control_action_button(
+    label: &str,
+    element_key: &'static str,
+    k: &Kit,
+    action: fn(&mut State),
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .on_press(move |s: &mut State| action(s))
+        .build(k)
+        .key(element_key)
+        .grow(1.0)
+}
+
 fn control_panel(control: &Control, k: &Kit) -> El {
-    let mut panel = col().key("control-panel").w(360.0).gap(14.0);
+    let mut panel = col().key("control-panel").w(372.0).gap(14.0);
     if let Some(error) = &control.error {
         panel = panel.child(
             Callout::danger()
@@ -583,6 +654,32 @@ fn control_panel(control: &Control, k: &Kit) -> El {
                 .build(k),
         );
     }
+    panel = panel.child(control_section(
+        k,
+        "Device",
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(control_action_button(
+                "Rotate",
+                "nav-rotate",
+                k,
+                control_rotate,
+            ))
+            .child(control_action_button(
+                "Screenshot",
+                "nav-screenshot",
+                k,
+                control_screenshot,
+            ))
+            .child(control_key_button(
+                "Vol −",
+                "volume_down",
+                "nav-volume-down",
+                k,
+            ))
+            .child(control_key_button("Vol +", "volume_up", "nav-volume-up", k)),
+    ));
     panel = panel.child(control_section(
         k,
         "Navigation",
@@ -897,6 +994,190 @@ fn avd_row(a: &Avd, running: Option<&RunningEmulator>, k: &Kit) -> El {
                 )
                 .child(actions),
         )
+}
+
+fn physical_row(d: &AdbDeviceInfo, k: &Kit) -> El {
+    let serial = d.serial.clone();
+    let display = d
+        .model
+        .as_ref()
+        .map(|m| m.replace('_', " "))
+        .unwrap_or_else(|| d.serial.clone());
+    let ready = d.state == "device";
+    let transport = if d.kind == "network" { "Wi-Fi" } else { "USB" };
+    let status = if ready {
+        Badge::new("Connected")
+            .variant(BadgeVariant::Success)
+            .build(k)
+    } else {
+        Badge::new(d.state.clone())
+            .variant(BadgeVariant::Warning)
+            .build(k)
+    };
+    let mut actions = row().gap(6.0).center_y();
+    if ready {
+        let key = serial.clone();
+        actions = actions.child(
+            Button::new("Control")
+                .variant(ButtonVariant::Contrast)
+                .help("View and control this phone's screen")
+                .on_press(move |s: &mut State| open_control(s, &key))
+                .build(k)
+                .key(format!("control-device-{}", d.serial)),
+        );
+    }
+    if d.kind == "network" {
+        let key = serial.clone();
+        actions = actions.child(
+            Button::new("Disconnect")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut State| {
+                    request_action(
+                        s,
+                        ActionRequest::Disconnect {
+                            serial: key.clone(),
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("disconnect-{}", d.serial)),
+        );
+    }
+    let mut details = vec![d.serial.clone(), transport.to_string()];
+    if let Some(product) = &d.product {
+        details.push(product.clone());
+    }
+    if !ready {
+        details.push("authorize USB debugging on the phone".to_string());
+    }
+    col()
+        .key(format!("device-{}", d.serial))
+        .w_full()
+        .gap(8.0)
+        .padding(16.0)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .border(1.0, k.c.border_base)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .gap(10.0)
+                                .center_y()
+                                .child(text(display).font(row_title_style()).color(k.c.text_base))
+                                .child(status),
+                        )
+                        .child(
+                            text(details.join(" · "))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(actions),
+        )
+}
+
+fn pair_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let Some(form) = &s.pair else { return };
+    let body = col()
+        .key("pair-body")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("USB phones appear in the list as soon as you accept the \"Allow USB debugging\" prompt. For Wi-Fi, turn on Wireless debugging in Developer options, then Pair with the pairing address and code, and Connect with the address on the main Wireless debugging screen.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        )
+        .child(
+            Field::new()
+                .label("IP address and port")
+                .control(
+                    TextInput::new(&form.address)
+                        .placeholder("192.168.1.42:37000")
+                        .width(None)
+                        .disabled(form.busy)
+                        .on_edit(|s: &mut State| &mut s.pair.as_mut().expect("pair open").address)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Pairing code (for Pair)")
+                .control(
+                    TextInput::new(&form.code)
+                        .placeholder("6-digit code from \"Pair device with pairing code\"")
+                        .width(None)
+                        .disabled(form.busy)
+                        .on_edit(|s: &mut State| &mut s.pair.as_mut().expect("pair open").code)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            text("Pairing uses the pairing port and code; connecting uses the IP:port on the main Wireless debugging screen (they are different).")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint)
+                .wrap(),
+        );
+    let mut body = body;
+    if let Some(error) = &form.error {
+        body = body.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap(),
+        );
+    }
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .disabled(form.busy)
+                .on_press(|s: &mut State| close_pair(s))
+                .build(k)
+                .key("pair-cancel"),
+        )
+        .child(
+            Button::new("Pair")
+                .variant(ButtonVariant::Outline)
+                .disabled(form.busy)
+                .help("adb pair <address> <code>")
+                .on_press(|s: &mut State| submit_pair(s, true))
+                .build(k)
+                .key("pair-pair"),
+        )
+        .child(
+            Button::new("Connect")
+                .variant(ButtonVariant::Contrast)
+                .disabled(form.busy)
+                .help("adb connect <address>")
+                .on_press(|s: &mut State| submit_pair(s, false))
+                .build(k)
+                .key("pair-connect"),
+        );
+    Dialog::new("pair-dialog", "Pair or connect a device")
+        .description("Wireless debugging and Wi-Fi devices")
+        .width(560.0)
+        .fit()
+        .open(true)
+        .on_close(|s: &mut State| close_pair(s))
+        .child(body)
+        .footer(footer)
+        .build(k, layer);
 }
 
 // ---------------------------------------------------------------- confirm dialog
@@ -1495,6 +1776,19 @@ mod tests {
             rt.find("control-Pixel_8_API_36").is_some(),
             "running AVD offers Control"
         );
+        assert!(
+            rt.find("open-pair").is_some(),
+            "header offers pairing / connecting devices"
+        );
+        assert!(
+            rt.find("control-device-38241FDJH01234").is_some(),
+            "USB phone gets a Control button"
+        );
+        assert!(
+            rt.find("disconnect-192.168.1.42:37000").is_some(),
+            "Wi-Fi device gets a Disconnect button"
+        );
+        assert!(rt.find("control-device-192.168.1.42:37000").is_some());
     }
 
     #[test]
@@ -1617,6 +1911,10 @@ mod tests {
         assert!(rt.find("nav-back").is_some());
         assert!(rt.find("nav-scroll-down").is_some());
         assert!(rt.find("control-type").is_some());
+        assert!(rt.find("nav-rotate").is_some());
+        assert!(rt.find("nav-screenshot").is_some());
+        assert!(rt.find("nav-volume-down").is_some());
+        assert!(rt.find("nav-volume-up").is_some());
 
         // Tapping the preview queues a tap command without panicking.
         let (x, y) = rt.find("device-screen").unwrap();
@@ -1690,5 +1988,63 @@ mod tests {
         assert!(rt.find("empty-quick-setup").is_some());
         assert!(rt.find("empty-new-avd").is_some());
         assert!(rt.find("empty-packages").is_some());
+    }
+
+    #[test]
+    fn physical_device_opens_the_control_page_and_back_returns() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| *s = crate::demo_state());
+        rt.frame(0.0);
+        click(&mut rt, "control-device-38241FDJH01234");
+        rt.frame(0.0);
+        let control = rt
+            .state
+            .control
+            .as_ref()
+            .expect("control opened for the USB phone");
+        assert_eq!(control.serial, "38241FDJH01234");
+        assert_eq!(control.display, "Pixel 8 Pro");
+        assert!(
+            rt.find("device-placeholder").is_some(),
+            "no frame yet for a fake serial"
+        );
+        click(&mut rt, "control-back");
+        rt.frame(0.0);
+        assert!(rt.state.control.is_none());
+    }
+
+    #[test]
+    fn pair_dialog_renders_and_validates_before_calling_adb() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.0));
+        rt.update(|s, _| crate::scene_pair(s));
+        rt.frame(0.0);
+        assert!(rt.find("pair-pair").is_some());
+        assert!(rt.find("pair-connect").is_some());
+        assert!(rt.find("pair-cancel").is_some());
+
+        // Empty address is rejected without starting a worker.
+        rt.update(|s, _| {
+            s.pair.as_mut().unwrap().address = TextEdit::default();
+            crate::submit_pair(s, false);
+        });
+        let form = rt.state.pair.as_ref().unwrap();
+        assert!(form.error.as_deref().unwrap_or("").contains("IP address"));
+        assert!(!form.busy);
+
+        // Pair mode requires a code.
+        rt.update(|s, _| {
+            let form = s.pair.as_mut().unwrap();
+            form.address = TextEdit::new("192.168.1.42:37000");
+            form.code = TextEdit::default();
+            crate::submit_pair(s, true);
+        });
+        let form = rt.state.pair.as_ref().unwrap();
+        assert!(form.error.as_deref().unwrap_or("").contains("pairing code"));
+        assert!(!form.busy);
+
+        // Cancel closes the dialog.
+        click(&mut rt, "pair-cancel");
+        rt.frame(0.0);
+        assert!(rt.state.pair.is_none());
     }
 }

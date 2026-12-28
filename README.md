@@ -7,8 +7,8 @@ coding agents.
 
 | Binary | What it is |
 | --- | --- |
-| **`avd-manager`** | A native desktop app (Rust + [Rune](https://github.com/anomalyco/rune)) that sets up the SDK from scratch, manages AVDs (create, clone, edit, start, stop, wipe, delete, snapshots), downloads system images / `emulator` / `platform-tools` with `sdkmanager`, and shows a live screen preview of a running emulator with tap, keys, scroll and text controls. |
-| **`avd-mcp`** | An MCP server (stdio) plus CLI with 65 tools: full setup (`env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart`), AVD and snapshot lifecycle, app install/launch/state/logs/crashes, screen snapshots with stable `@eN` refs, tap/type/fill/drag/scroll_to/checks, device settings, recording, shell and emulator-console escape hatches. |
+| **`avd-manager`** | A native desktop app (Rust + [Rune](https://github.com/anomalyco/rune)) that sets up the SDK from scratch, manages AVDs (create, clone, edit, start, stop, wipe, delete, snapshots), downloads system images / `emulator` / `platform-tools` with `sdkmanager`, lists physical phones over USB and Wi-Fi (pair/connect dialog), and shows a live screen preview with tap, rotate, screenshot, volume, keys, scroll and text controls for emulators and physical devices. |
+| **`avd-mcp`** | An MCP server (stdio) plus CLI with 80 tools: full setup (`env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart`), AVD and snapshot lifecycle, physical devices and wireless ADB (`devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart`), app install/launch/state/logs/crashes, device files, APK inspection, screen snapshots with stable `@eN` refs, tap/type/fill/drag/scroll_to/checks, extended emulator controls (battery, network, calls, SMS), device settings, recording, shell and emulator-console escape hatches. Every device tool accepts a running AVD name **or** any adb serial (USB phone, Wi-Fi `host:port`, `emulator-5554`). |
 
 Both share one UI-free crate (`avd-core`) that talks to the official Android SDK tools
 (`avdmanager`, `emulator`, `adb`, `sdkmanager`) and to the plain-text AVD files, so it works
@@ -16,13 +16,17 @@ alongside AVDs created by Android Studio.
 
 ![AVD Manager](docs/overview.png)
 
-| Live emulator control | One-call setup |
+| Live device control | One-call setup |
 | --- | --- |
 | ![Control page](docs/control.png) | ![Setup](docs/setup.png) |
 
 | New virtual device | SDK packages |
 | --- | --- |
 | ![Create dialog](docs/create.png) | ![SDK packages](docs/packages.png) |
+
+Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port — USB phones appear automatically once USB debugging is authorized:
+
+![Pair or connect](docs/pair.png)
 
 ## Features
 
@@ -37,10 +41,15 @@ alongside AVDs created by Android Studio.
 - **Edit** — change RAM, CPU cores and internal storage in place.
 - **Wipe / Delete** — with a confirmation dialog. Wipe removes userdata, cache and snapshots while
   the AVD is stopped; delete removes the AVD through `avdmanager`.
-- **Control** — click **Control** on a running AVD to open a live view of the emulator screen
-  (refreshed about once a second): click the preview to tap the device, use Back / Home / Recents /
-  Power / Enter / Delete / Tab / Esc, scroll up/down, and type text or text + Enter into the focused
-  field. **Stop emulator** and **← Devices** are in the header.
+- **Control** — click **Control** on a running AVD or a connected phone to open a live view of its
+  screen (refreshed about once a second): click the preview to tap, use Rotate / Screenshot /
+  Vol − / Vol +, Back / Home / Recents / Power, Enter / Delete / Tab / Esc, scroll up/down, and type
+  text or text + Enter into the focused field. **Stop emulator** and **← Devices** are in the header.
+- **Physical devices** — USB phones/tablets appear in a **Physical devices** list (with model,
+  serial, USB/Wi-Fi and ready state; unauthorized devices show the state and the USB-debugging
+  hint). Network devices have **Disconnect**; all ready devices have **Control**.
+  **Connect device…** opens a dialog to *Pair* (`adb pair` with the Wireless debugging pairing
+  address + code) or *Connect* (`adb connect` to the IP:port). **Refresh** rescans adb.
 - **SDK packages** — a Device-Manager-style downloader: browse system images for this machine's ABI
   and the `emulator` / `platform-tools` runtime tools, install them with `sdkmanager` (licenses are
   accepted automatically), with a progress bar and Cancel. Downloaded images appear in the New AVD
@@ -164,15 +173,22 @@ avd-mcp skill install --dir ./my-skills # one folder
 | --- | --- |
 | Setup | `env_check`, `sdk_bootstrap`, `sdk_licenses`, `quickstart` |
 | AVD lifecycle | `avd_list`, `avd_status`, `avd_create`, `avd_clone`, `avd_edit`, `avd_delete`, `avd_wipe`, `avd_start`, `avd_wait_boot`, `avd_stop`, `avd_snapshots`, `snapshot_save`, `snapshot_load`, `snapshot_delete` |
+| Physical devices / ADB | `devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart` |
 | SDK / packages | `sdk_status`, `device_profiles`, `system_images`, `sdk_list_packages`, `sdk_install`, `sdk_uninstall` |
-| Apps and files | `app_install`, `app_uninstall`, `app_launch`, `app_terminate`, `app_list`, `app_state`, `app_foreground`, `app_clear_data`, `app_permission`, `open_url`, `logcat`, `crashes`, `push_file`, `pull_file` |
+| Apps | `app_install`, `app_uninstall`, `app_launch`, `app_terminate`, `app_list`, `app_state`, `app_foreground`, `app_clear_data`, `app_permission`, `open_url`, `logcat`, `crashes`, `apk_info` |
+| Device files | `files_list`, `read_file`, `delete_file`, `make_dir`, `push_file`, `pull_file` |
 | Screen and input | `snapshot`, `screenshot`, `tap`, `long_press`, `double_tap`, `drag`, `swipe`, `scroll`, `scroll_to`, `type_text`, `fill`, `key` |
 | Checks and batching | `wait_for`, `expect`, `wait_idle`, `wait`, `batch` |
-| Device settings | `device_info`, `device_rotate`, `device_ui_mode`, `device_font_scale`, `device_animations`, `device_power`, `device_location`, `emulator_console`, `shell` |
+| Device settings | `device_info`, `device_rotate`, `device_ui_mode`, `device_font_scale`, `device_animations`, `device_power`, `device_location`, `device_battery`, `device_network`, `device_call`, `device_end_call`, `device_sms`, `emulator_console`, `shell` |
 | Media | `screen_record` |
 
-- Device tools take `avd` (AVD name). Omit it when exactly one emulator is running, or set
-  `AVD_MCP_AVD`.
+- Device tools take `avd`: a running AVD name **or** any adb serial (`emulator-5554`, a USB phone
+  serial from `devices_list`, or a Wi-Fi `host:port` from `adb_connect`). Omit it when exactly one
+  device is connected, or set `AVD_MCP_AVD`.
+- Physical phones: enable Developer options → USB debugging (accept the RSA prompt) or Wireless
+  debugging; `adb_pair` with the pairing address + code, then `adb_connect` with the IP:port from
+  the main Wireless debugging screen. Unauthorized or offline devices are named with their state
+  in errors, and `adb_restart` restarts the local adb server.
 - Tools that modify state return JSON (`"schema": 1`); screen tools return text. Failures are
   tool results with `isError: true` and a human-readable explanation (for example the labels that
   are visible instead).
@@ -260,6 +276,21 @@ Rune is pre-release; this repo pins one `dev` revision. To update, change the `r
 under `[workspace.dependencies]` in `Cargo.toml` (same URL and `rev` for `rune` and `rune-kit`),
 run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Rune's
 `rust-toolchain.toml` / `rust-version` for the minimum toolchain.
+
+## Android Studio feature coverage
+
+| Android Studio area | Here |
+| --- | --- |
+| Device Manager (AVD list/create/edit/clone/wipe/delete/cold boot/stop/start, on-disk state, snapshots) | GUI + MCP (`avd_*`, `avd_snapshots`, `snapshot_*`) |
+| SDK Manager (platforms/tools/images list, install, uninstall, licenses, details) | GUI **SDK packages** + MCP (`sdk_list_packages`, `sdk_install`, `sdk_uninstall`, `sdk_licenses`, `system_images`) |
+| SDK setup / first-run | GUI setup checklist + **Set up automatically** / **Quick setup**; MCP `env_check`, `sdk_bootstrap`, `quickstart` |
+| Running Devices (screen mirror, tap, rotate, volume, back/home/recents, keyboard input, screenshots, extended controls) | GUI **Control** page; MCP `snapshot`, `screenshot`, `tap`, `drag`, `swipe`, `type_text`, `fill`, `key`, `device_rotate`, `device_power`, `device_battery`, `device_network`, `device_call`, `device_sms`, `device_location`, `emulator_console`, `screen_record` |
+| Physical devices / Device Manager wireless pairing | GUI **Physical devices** + **Connect device…**; MCP `devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart` |
+| Logcat | MCP `logcat` (lines, package pid, substring, level, tag, clear) and `crashes` |
+| Device Explorer / file transfer | MCP `files_list`, `read_file`, `delete_file`, `make_dir`, `push_file`, `pull_file` |
+| APK Analyzer (manifest, versions, SDKs, permissions, size) + install | MCP `apk_info`, `app_install` |
+| App management (launch, force stop, clear data, permissions, deep links) | MCP `app_*`, `open_url` |
+| Code editor, Gradle builds, debugger, CPU/memory profilers, Layout Inspector, Compose previews, test runner | Out of scope — this is a device/emulator/SDK manager, not an IDE |
 
 ## Notes and limitations
 

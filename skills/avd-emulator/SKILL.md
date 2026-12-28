@@ -1,18 +1,20 @@
 ---
 name: avd-emulator
-description: Drive Android emulators (AVDs) with the avd-mcp MCP tools or CLI - create/start/stop AVDs, download system images with sdkmanager, install and launch APKs, read the screen as text with @eN refs, tap/type/scroll/swipe, wait for UI, read logcat and take screenshots. Use for Android QA, UI automation, crash triage, reproduction steps, or running Android apps on Linux without Android Studio.
+description: Drive Android emulators (AVDs) and physical Android phones (USB or Wi-Fi debugging) with the avd-mcp MCP tools or CLI - set up the SDK from scratch, create/start/stop AVDs, download system images with sdkmanager, pair/connect/disconnect devices, install and launch APKs, inspect APKs, read the screen as text with @eN refs, tap/type/fill/scroll/drag, wait for UI, read logcat/crashes, manage device files and take screenshots. Use for Android QA, UI automation, crash triage, reproduction steps, or running Android apps on Linux without Android Studio.
 ---
 
 # Driving Android emulators (avd-mcp)
 
-`avd-mcp` manages Android Virtual Devices (AVDs) and drives running emulators through the
-official Android SDK tools (`emulator`, `avdmanager`, `adb`, `sdkmanager`). It is the same tool
-set over MCP (stdio) and as a plain shell command, so every tool below can also be run as
-`avd-mcp call <tool> '<json>'`.
+`avd-mcp` manages Android Virtual Devices (AVDs), physical Android phones (USB or Wi-Fi) and
+the Android SDK through the official tools (`emulator`, `avdmanager`, `adb`, `sdkmanager`,
+`apkanalyzer`). It is the same tool set over MCP (stdio) and as a plain shell command, so every
+tool below can also be run as `avd-mcp call <tool> '<json>'`.
 
-**Always pass `avd`** (the AVD name) when more than one emulator is running. When omitted, device
-tools use `$AVD_MCP_AVD` if set, otherwise the only running emulator. Never assume it is yours
-when several are running.
+**Always pass `avd`** when more than one device is connected. `avd` accepts either a **running AVD
+name** (`Pixel_8_API_36`) or **any adb serial**: `emulator-5554`, a USB phone serial such as
+`38241FDJH01234`, or a Wi-Fi `host:port` from `adb_connect`. When omitted, device tools use
+`$AVD_MCP_AVD` if set, otherwise the only ready device. Never assume a device is yours when
+several are connected.
 
 Every tool's exact arguments are in `tools/list`; this file teaches the loop.
 
@@ -80,6 +82,31 @@ avd_start {"name": "qa", "headless": true}                // waits for boot by d
   `ANDROID_HOME` to an SDK root that has `emulator/`, `cmdline-tools/latest/bin` and
   `platform-tools`.
 
+## 1b. Physical phones (USB and Wi-Fi debugging)
+
+```jsonc
+devices_list {}                                         // every adb device: serial, state, kind (emulator/usb/network), model, avd
+adb_pair {"address": "192.168.1.42:37123", "code": "482913"}   // Wireless debugging "Pair device with pairing code"
+adb_connect {"address": "192.168.1.42:37000"}          // IP:port on the main Wireless debugging screen
+adb_disconnect {"address": "192.168.1.42:37000"}       // omit address to disconnect every network device
+adb_restart {}                                          // adb kill-server + start-server (like Studio's Restart ADB)
+```
+
+- **USB phone**: on the phone enable Developer options -> USB debugging, plug it in and accept
+  the "Allow USB debugging" prompt. It then shows in `devices_list` with `kind: "usb"` and
+  `state: "device"`. State `unauthorized` means the prompt was not accepted; `offline` means
+  reconnect / `adb_restart`. Device tools use the USB serial as `avd`, e.g.
+  `snapshot {"avd": "38241FDJH01234"}` or `tap {"avd": "38241FDJH01234", "target": "Allow"}`.
+- **Wi-Fi (Android 11+)**: Developer options -> Wireless debugging. Tap "Pair device with pairing
+  code" and pass that dialog's IP:port + 6-digit code to `adb_pair`; then pass the IP:port shown on
+  the main Wireless debugging screen to `adb_connect` (pairing and connecting ports are
+  different). The device appears with `kind: "network"` and its `host:port` is the `avd` value.
+- Physical devices run the same screen/input/app/file/log commands as emulators, but emulator-only
+  calls (`device_battery` set, `device_network`, `device_call`, `device_sms`, `device_location`,
+  `emulator_console`) only work on emulators; on a phone use `device_power`/`key`/`shell` instead.
+- `avd_status {"avd": "<serial>"}` reports a physical device's state, booted flag, foreground app,
+  screen size and full `device_info`.
+
 ## 2. Install and launch apps
 
 ```jsonc
@@ -103,6 +130,9 @@ More app tools:
 - `app_permission {"package": "...", "permission": "android.permission.CAMERA", "action": "grant"|"revoke"}`.
 - `open_url {"url": "myapp://settings", "package": "com.example.app"}` — ACTION_VIEW intent
   (optional package), answers with the next screen.
+- `apk_info {"path": "/abs/path/app.apk"}` — inspect a local APK like Android Studio's APK
+  Analyzer (no device needed): `package`, `version_name`, `version_code`, `min_sdk`,
+  `target_sdk`, `debuggable`, `permissions`, `bytes`.
 
 ## 3. The loop: snapshot, act, read the answer
 
@@ -195,7 +225,9 @@ Flutter/Compose elements may show few or no nodes — if a snapshot is empty or 
 It returns the saved path. Add `"inline": true` to also get the PNG as image content in the MCP
 result (for vision-capable clients). Look at layout, colours, images or rendering there; use
 snapshot for everything else. `screen_record {"seconds": 5}` records an MP4 with `screenrecord`
-(blocking) and returns its local path.
+(blocking) and returns its local path. Use `files_list`, `read_file`, `delete_file`, `make_dir`,
+`push_file` and `pull_file` for device storage (e.g. `/sdcard/Download`); `read_file` is capped at
+`max_bytes` (default 64 KB) and refuses binary files — use `pull_file` for those.
 
 ## 6. Logs
 
@@ -206,7 +238,9 @@ logcat {"package": "com.example.app", "clear": true}   // clear buffer before re
 ```
 
 `crashes {"lines": 400}` scans logcat and returns the crash/ANR blocks (FATAL EXCEPTION, ANR in,
-Fatal signal, process died) with their stack traces, or says none were found.
+Fatal signal, process died) with their stack traces, or says none were found. `logcat` also takes
+`level` (minimum V/D/I/W/E/F) and `tag` (substring) to narrow noise, e.g.
+`logcat {"package": "com.example.app", "level": "W", "tag": "OkHttp"}`.
 
 When `package` is given, logcat is restricted to the app's current pid (`pidof`). `filter` keeps
 only lines containing the text (case-insensitive). Crash traces look like:
@@ -215,8 +249,14 @@ followed by `at com.example.app...` frames. `ANR in com.example.app` marks a han
 
 ## 7. Files between computer and device
 
-`push_file {"local": "/tmp/seed.db", "remote": "/sdcard/Download/seed.db"}` and
-`pull_file {"remote": "/sdcard/Download/report.txt", "local": "/tmp/report.txt"}`.
+```jsonc
+files_list {"path": "/sdcard/Download"}                 // JSON entries: name, kind (dir/file/link), size, mode
+read_file {"path": "/sdcard/Download/log.txt"}          // text file (max_bytes default 64 KB; binary refused)
+make_dir {"path": "/sdcard/Download/seed"}              // mkdir -p
+push_file {"local": "/tmp/seed.db", "remote": "/sdcard/Download/seed.db"}
+pull_file {"remote": "/sdcard/Download/report.txt", "local": "/tmp/report.txt"}
+delete_file {"path": "/sdcard/Download/seed", "recursive": true}   // refuses / and /sdcard roots
+```
 
 ## 7b. Device info, settings and escape hatches
 
@@ -228,7 +268,11 @@ device_font_scale {"scale": 1.3}                           // 0.5-3.0
 device_animations {"enabled": false}                       // off = faster, steadier UI automation
 device_power {"action": "unlock"}                          // wake / sleep / unlock (no PIN/pattern)
 device_location {"lat": -16.92, "lon": 145.77}             // emulator GPS fix
-emulator_console {"command": "power capacity 50"}          // any `adb emu` console command (network delay/speed, sms send, gsm call, ...)
+device_battery {}                                          // read virtual battery; {"level": 25, "charging": false} sets it
+device_network {}                                          // read network speed/latency; {"profile": "edge"} or {"latency_ms": 800}
+device_call {"number": "5551234"}                          // incoming call; device_end_call {"number": "5551234"}
+device_sms {"number": "5551234", "text": "hello"}          // deliver an SMS
+emulator_console {"command": "power capacity 50"}          // any `adb emu` console command
 shell {"command": "dumpsys meminfo com.example.app"}       // raw `adb shell` escape hatch
 ```
 

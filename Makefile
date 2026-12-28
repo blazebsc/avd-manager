@@ -41,6 +41,7 @@ screenshots:
 	$(CARGO) run -q -p avd-manager -- --scene create --snap docs/create.png --size 940x680 --scale 1 --theme dark
 	$(CARGO) run -q -p avd-manager -- --scene packages --snap docs/packages.png --size 940x680 --scale 1 --theme dark
 	$(CARGO) run -q -p avd-manager -- --scene setup --snap docs/setup.png --size 940x680 --scale 1 --theme dark
+	$(CARGO) run -q -p avd-manager -- --scene pair --snap docs/pair.png --size 940x680 --scale 1 --theme dark
 
 clean:
 	$(CARGO) clean

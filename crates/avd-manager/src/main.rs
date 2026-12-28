@@ -26,6 +26,8 @@ pub struct Data {
     pub sdk: Option<Sdk>,
     pub avds: Vec<avd::Avd>,
     pub running: Vec<device::RunningEmulator>,
+    /// Every device adb sees (emulators and physical phones over USB or Wi-Fi).
+    pub adb: Vec<device::AdbDeviceInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,7 @@ pub enum ActionKind {
     Wipe,
     Start,
     Stop,
+    Disconnect,
 }
 
 pub enum ActionRequest {
@@ -102,6 +105,9 @@ pub enum ActionRequest {
     Stop {
         name: String,
     },
+    Disconnect {
+        serial: String,
+    },
 }
 
 impl ActionRequest {
@@ -113,6 +119,7 @@ impl ActionRequest {
             ActionRequest::Wipe { .. } => ActionKind::Wipe,
             ActionRequest::Start { .. } => ActionKind::Start,
             ActionRequest::Stop { .. } => ActionKind::Stop,
+            ActionRequest::Disconnect { .. } => ActionKind::Disconnect,
         }
     }
 
@@ -177,6 +184,10 @@ impl ActionRequest {
                 let serial = avd::stop_avd(&sdk, &name)?;
                 Ok(format!("Stopped \"{name}\" ({serial})"))
             }
+            ActionRequest::Disconnect { serial } => {
+                device::adb_disconnect(&sdk, Some(&serial))?;
+                Ok(format!("Disconnected {serial}"))
+            }
         }
     }
 }
@@ -231,6 +242,18 @@ pub enum ControlCmd {
         text: String,
         enter: bool,
     },
+    Rotate,
+    Screenshot {
+        path: PathBuf,
+    },
+}
+
+/// Wireless debugging pairing / connecting form.
+pub struct PairForm {
+    pub address: TextEdit,
+    pub code: TextEdit,
+    pub error: Option<String>,
+    pub busy: bool,
 }
 
 /// Live screen preview and controls for one running emulator.
@@ -271,7 +294,10 @@ pub struct State {
     pub env_loader: Latest<setup::EnvReport>,
 
     pub control: Option<Control>,
-    pub control_action: Latest<Result<(), String>>,
+    pub control_action: Latest<Result<Option<String>, String>>,
+
+    pub pair: Option<PairForm>,
+    pub pair_action: Latest<Result<String, String>>,
 
     pub setup_job: Option<SetupJob>,
 
@@ -312,6 +338,8 @@ impl Default for State {
             env_loader: Latest::default(),
             control: None,
             control_action: Latest::default(),
+            pair: None,
+            pair_action: Latest::default(),
             setup_job: None,
             action: Latest::default(),
             form: None,
@@ -344,16 +372,19 @@ fn load_data() -> Data {
         Some(sdk) => {
             let avds = avd::list_avds(&sdk.avd_home);
             let running = device::running_emulators(&sdk);
+            let adb = device::adb_devices_long(&sdk).unwrap_or_default();
             Data {
                 sdk: Some(sdk),
                 avds,
                 running,
+                adb,
             }
         }
         None => Data {
             sdk: None,
             avds: Vec::new(),
             running: Vec::new(),
+            adb: Vec::new(),
         },
     }
 }
@@ -435,7 +466,7 @@ pub fn map_pointer(x: f32, y: f32, w: f32, h: f32, dw: u32, dh: u32) -> (i32, i3
     (px, py)
 }
 
-pub fn open_control(s: &mut State, name: &str) {
+pub fn open_control(s: &mut State, key: &str) {
     let Some(sdk) = Sdk::discover() else {
         toast(
             s,
@@ -445,38 +476,55 @@ pub fn open_control(s: &mut State, name: &str) {
         );
         return;
     };
-    let Some(running) = s
-        .data
-        .as_ref()
-        .and_then(|d| d.running.iter().find(|r| r.avd == name))
-        .cloned()
-    else {
+    let Some(data) = s.data.as_ref() else { return };
+    let (serial, display) = if let Some(running) = data.running.iter().find(|r| r.avd == key) {
+        let display = data
+            .avds
+            .iter()
+            .find(|a| a.name == key)
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| key.to_string());
+        (running.serial.clone(), display)
+    } else if let Some(adb) = data.adb.iter().find(|d| d.serial == key) {
+        if adb.state != "device" {
+            toast(
+                s,
+                "Device not ready",
+                Some(format!(
+                    "{} is {}. Authorize USB debugging on the phone and reconnect.",
+                    adb.serial, adb.state
+                )),
+                true,
+            );
+            return;
+        }
+        let display = adb
+            .model
+            .as_ref()
+            .map(|m| m.replace('_', " "))
+            .unwrap_or_else(|| adb.serial.clone());
+        (adb.serial.clone(), display)
+    } else {
         toast(
             s,
-            "Emulator is not running",
-            Some(format!("Start \"{name}\" first, then open its screen.")),
+            "Device is not connected",
+            Some(format!("Start \"{key}\" or connect the device again.")),
             true,
         );
         return;
     };
-    let display = s
-        .data
-        .as_ref()
-        .and_then(|d| d.avds.iter().find(|a| a.name == name))
-        .map(|a| a.display_name.clone())
-        .unwrap_or_else(|| name.to_string());
     let (tx, rx) = mpsc::channel::<FrameMsg>();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let waker = s.waker.clone();
-    let serial = running.serial.clone();
+    let serial_thread = serial.clone();
     let sdk_thread = sdk.clone();
     std::thread::spawn(move || {
         loop {
             if stop_thread.load(Ordering::Relaxed) {
                 break;
             }
-            match device::screenshot_raw(&sdk_thread, &serial) {
+            match device::screenshot_raw(&sdk_thread, &serial_thread) {
                 Ok(raw) => {
                     let scaled = device::downscale_rgba(&raw, 270);
                     let message = FrameMsg::Frame {
@@ -509,9 +557,9 @@ pub fn open_control(s: &mut State, name: &str) {
         }
     });
     s.control = Some(Control {
-        avd: name.to_string(),
+        avd: key.to_string(),
         display,
-        serial: running.serial,
+        serial,
         rx,
         stop,
         frame: None,
@@ -532,13 +580,20 @@ pub fn control_command(s: &mut State, cmd: ControlCmd) {
     let Some(control) = &s.control else { return };
     let serial = control.serial.clone();
     s.control_action
-        .request(cmd, move |cmd| -> Result<(), String> {
+        .request(cmd, move |cmd| -> Result<Option<String>, String> {
             let sdk = Sdk::discover().ok_or_else(|| view::SDK_MISSING.to_string())?;
             match cmd {
-                ControlCmd::Tap(x, y) => device::input_tap(&sdk, &serial, x, y),
-                ControlCmd::Key(key) => device::input_key(&sdk, &serial, &key),
+                ControlCmd::Tap(x, y) => {
+                    device::input_tap(&sdk, &serial, x, y)?;
+                    Ok(None)
+                }
+                ControlCmd::Key(key) => {
+                    device::input_key(&sdk, &serial, &key)?;
+                    Ok(None)
+                }
                 ControlCmd::Swipe { x1, y1, x2, y2, ms } => {
-                    device::input_swipe(&sdk, &serial, x1, y1, x2, y2, ms)
+                    device::input_swipe(&sdk, &serial, x1, y1, x2, y2, ms)?;
+                    Ok(None)
                 }
                 ControlCmd::Type { text, enter } => {
                     device::input_text(&sdk, &serial, &text)?;
@@ -546,10 +601,47 @@ pub fn control_command(s: &mut State, cmd: ControlCmd) {
                         std::thread::sleep(Duration::from_millis(150));
                         device::input_key(&sdk, &serial, "enter")?;
                     }
-                    Ok(())
+                    Ok(None)
+                }
+                ControlCmd::Rotate => {
+                    let info = device::system_info(&sdk, &serial)?;
+                    let next = (info.rotation + 1) % 4;
+                    device::set_rotation(&sdk, &serial, next)?;
+                    let label = match next {
+                        0 => "portrait",
+                        1 => "landscape",
+                        2 => "upside down",
+                        _ => "reverse landscape",
+                    };
+                    Ok(Some(format!("Rotated to {label}")))
+                }
+                ControlCmd::Screenshot { path } => {
+                    let saved = device::screenshot(&sdk, &serial, &path)?;
+                    Ok(Some(format!("Screenshot saved to {}", saved.display())))
                 }
             }
         });
+}
+
+pub fn control_rotate(s: &mut State) {
+    control_command(s, ControlCmd::Rotate);
+}
+
+pub fn control_screenshot(s: &mut State) {
+    let Some(control) = &s.control else { return };
+    let key: String = control
+        .avd
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let path = std::env::temp_dir().join(format!("avd-{key}-screen.png"));
+    control_command(s, ControlCmd::Screenshot { path });
 }
 
 pub fn control_key(s: &mut State, key: &str) {
@@ -660,6 +752,56 @@ pub fn cancel_setup(s: &mut State) {
         job.cancelling = true;
         job.status = "Cancelling…".into();
     }
+}
+
+// ---------------------------------------------------------------- pair / connect a device
+
+pub fn open_pair(s: &mut State) {
+    s.pair = Some(PairForm {
+        address: TextEdit::default(),
+        code: TextEdit::default(),
+        error: None,
+        busy: false,
+    });
+}
+
+pub fn close_pair(s: &mut State) {
+    s.pair = None;
+}
+
+/// `pair = true` pairs with a pairing port + code; `pair = false` runs `adb connect` with the address.
+pub fn submit_pair(s: &mut State, pair: bool) {
+    let Some(form) = s.pair.as_mut() else { return };
+    if form.busy {
+        return;
+    }
+    let address = form.address.text.trim().to_string();
+    let code = form.code.text.trim().to_string();
+    if address.is_empty() {
+        form.error = Some(
+            "Enter the IP address and port shown on the phone's Wireless debugging screen.".into(),
+        );
+        return;
+    }
+    if pair && code.is_empty() {
+        form.error = Some("Enter the pairing code shown on the phone.".into());
+        return;
+    }
+    form.busy = true;
+    form.error = None;
+    s.pair_action
+        .request((address, code, pair), |(address, code, pair)| -> Result<String, String> {
+            let sdk = Sdk::discover().ok_or_else(|| view::SDK_MISSING.to_string())?;
+            if pair {
+                let output = device::adb_pair(&sdk, &address, &code)?;
+                Ok(format!(
+                    "Paired with {address}: {output} · Now use Connect with the IP:port on the main Wireless debugging screen."
+                ))
+            } else {
+                let output = device::adb_connect(&sdk, &address)?;
+                Ok(output)
+            }
+        });
 }
 
 pub fn open_create(s: &mut State) {
@@ -978,12 +1120,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             s.env_loader.request((), |_| setup::environment_report());
         }
         if let Some(control) = s.control.as_mut() {
-            let still_running = s
-                .data
-                .as_ref()
-                .is_some_and(|d| d.running.iter().any(|r| r.avd == control.avd));
-            if !still_running && control.error.is_none() {
-                control.error = Some("The emulator stopped".to_string());
+            let still_connected = s.data.as_ref().is_some_and(|d| {
+                d.adb
+                    .iter()
+                    .any(|x| x.serial == control.serial && x.state == "device")
+            });
+            if !still_connected && control.error.is_none() {
+                control.error = Some("The device disconnected".to_string());
                 control.stop.store(true, Ordering::Relaxed);
             }
         }
@@ -1189,10 +1332,35 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    if let Some(result) = s.control_action.take()
-        && let Err(error) = result
-    {
-        toast(s, "Emulator command failed", Some(error), true);
+    if let Some(result) = s.control_action.take() {
+        match result {
+            Err(error) => {
+                toast(s, "Emulator command failed", Some(error), true);
+                changed = true;
+            }
+            Ok(Some(message)) => {
+                toast(s, message, None, false);
+                changed = true;
+            }
+            Ok(None) => {}
+        }
+    }
+    if let Some(result) = s.pair_action.take() {
+        match result {
+            Ok(message) => {
+                s.pair = None;
+                toast(s, message, None, false);
+                s.next_refresh = 0.0;
+            }
+            Err(error) => {
+                if let Some(form) = s.pair.as_mut() {
+                    form.busy = false;
+                    form.error = Some(error);
+                } else {
+                    toast(s, "Could not connect device", Some(error), true);
+                }
+            }
+        }
         changed = true;
     }
 
@@ -1264,7 +1432,8 @@ fn setup(s: &mut State, waker: Waker) {
     s.images_loader.set_waker(waker.clone());
     s.packages_loader.set_waker(waker.clone());
     s.env_loader.set_waker(waker.clone());
-    s.control_action.set_waker(waker);
+    s.control_action.set_waker(waker.clone());
+    s.pair_action.set_waker(waker);
 }
 
 pub fn build_app() -> App<State> {
@@ -1358,12 +1527,42 @@ pub fn demo_state() -> State {
         serial: "emulator-5554".to_string(),
         state: "device".to_string(),
     }];
+    let adb = vec![
+        device::AdbDeviceInfo {
+            serial: "emulator-5554".to_string(),
+            state: "device".to_string(),
+            kind: "emulator".to_string(),
+            model: Some("sdk_gphone64_x86_64".to_string()),
+            product: Some("sdk_gphone64_x86_64".to_string()),
+            device: Some("emu64xa".to_string()),
+            transport_id: Some("1".to_string()),
+        },
+        device::AdbDeviceInfo {
+            serial: "38241FDJH01234".to_string(),
+            state: "device".to_string(),
+            kind: "usb".to_string(),
+            model: Some("Pixel_8_Pro".to_string()),
+            product: Some("husky".to_string()),
+            device: Some("husky".to_string()),
+            transport_id: Some("2".to_string()),
+        },
+        device::AdbDeviceInfo {
+            serial: "192.168.1.42:37000".to_string(),
+            state: "device".to_string(),
+            kind: "network".to_string(),
+            model: Some("Pixel_7".to_string()),
+            product: Some("panther".to_string()),
+            device: Some("panther".to_string()),
+            transport_id: Some("3".to_string()),
+        },
+    ];
     State {
         frozen: true,
         data: Some(Data {
             sdk: Some(demo_sdk()),
             avds,
             running,
+            adb,
         }),
         ..State::default()
     }
@@ -1745,6 +1944,16 @@ fn scene_setup_progress(s: &mut State) {
     });
 }
 
+fn scene_pair(s: &mut State) {
+    *s = demo_state();
+    s.pair = Some(PairForm {
+        address: TextEdit::new("192.168.1.42:37000"),
+        code: TextEdit::new("123456"),
+        error: None,
+        busy: false,
+    });
+}
+
 pub type Scene = (&'static str, fn(&mut State));
 
 pub const SCENES: &[Scene] = &[
@@ -1760,6 +1969,7 @@ pub const SCENES: &[Scene] = &[
     ("packages", scene_packages),
     ("toast", scene_toast),
     ("control", scene_control),
+    ("pair", scene_pair),
 ];
 
 fn main() {
