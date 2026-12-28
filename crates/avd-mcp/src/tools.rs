@@ -999,7 +999,7 @@ pub fn tool_specs() -> Vec<Value> {
 
     add(
         "wear_pair",
-        "Pair a Wear OS emulator or watch with a phone emulator or physical phone, like Android Studio's Pair Wearable: sets up the adb forward/reverse bridge on port 5601, refreshes Google Play services on the Wear device, grants BLUETOOTH_CONNECT and launches the phone's Wear companion pairing flow, then waits for the pairing status. `phone` and `wear` can be adb serials or running AVD names. Returns JSON.",
+        "Pair a Wear OS emulator or watch with a phone emulator or physical phone, like Android Studio's Pair Wearable: sets up the adb forward/reverse bridge on port 5601, refreshes Google Play services on the Wear device, downloads and installs the Google-signed Wear companion APK if the phone lacks it (cached, verified by size and MD5; set AVD_WEAR_COMPANION_APK for a local file), grants BLUETOOTH_CONNECT, launches the companion pairing activity, waits for pairing, then closes the companion app so no sign-in screen is left open. `phone` and `wear` can be adb serials or running AVD names. Returns JSON.",
         schema(
             json!({
                 "phone": {"type": "string", "description": "Phone adb serial or running phone AVD name."},

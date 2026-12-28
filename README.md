@@ -90,7 +90,12 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   on the watch), refreshes Google Play services on the watch, grants `BLUETOOTH_CONNECT` and
   launches the phone's companion pairing activity (Pixel Watch app's `EmulatorActivity` for a
   Wear emulator, or the companion app launcher for a physical watch), then waits for the
-  pairing status. If the companion app is missing the phone opens its store page.
+  pairing status. If the companion app is missing it downloads the Google-signed APK (from the
+  Aptoide mirror, with size and MD5 checks, cached under `~/.cache/avd-manager/apks`), installs
+  it with `adb install -r`, and falls back to the store page only if that fails; set
+  `AVD_WEAR_COMPANION_APK` to use a local APK file instead. After silent pairing the companion
+  app is closed and the phone returns to its home screen, so its optional Google sign-in screen
+  is not left in front of you.
 - **Physical devices**: USB phones/tablets appear in a **Physical devices** list (with model,
   serial, USB/Wi-Fi and ready state; unauthorized devices show the state and the USB-debugging
   hint). Network devices have **Disconnect**; all ready devices have **Control**.

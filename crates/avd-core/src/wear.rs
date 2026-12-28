@@ -2,7 +2,10 @@
 //! assistant uses: a phone-side forward and a watch-side reverse of port 5601, a GMS refresh
 //! broadcast on the watch, and the Wear OS companion app (normally Pixel Watch) on the phone.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use md5::{Digest, Md5};
 
 use crate::avd::Avd;
 use crate::device;
@@ -247,6 +250,222 @@ fn refresh_watch_connection(sdk: &Sdk, wear_serial: &str, wear_node: &str) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApkDownload {
+    pub url: String,
+    pub version: String,
+    pub size: u64,
+    pub md5: Option<String>,
+    pub signer: Option<String>,
+}
+
+fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("AVD_MANAGER_CACHE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("apks");
+    }
+    if cfg!(windows)
+        && let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(local).join("avd-manager").join("apks");
+    }
+    if let Some(home) = crate::sdk::home_dir() {
+        if cfg!(target_os = "macos") {
+            return home.join("Library/Caches/avd-manager/apks");
+        }
+        return home.join(".cache/avd-manager/apks");
+    }
+    std::env::temp_dir().join("avd-manager/apks")
+}
+
+/// Parse the Aptoide app metadata reply for a companion APK.
+pub fn parse_aptoide_app(json: &str) -> Result<ApkDownload, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid Aptoide reply: {e}"))?;
+    let data = value
+        .get("nodes")
+        .and_then(|v| v.get("meta"))
+        .and_then(|v| v.get("data"))
+        .ok_or("Aptoide did not return app metadata")?;
+    let file = data
+        .get("file")
+        .ok_or("Aptoide metadata has no file entry")?;
+    let url = file
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://"))
+        .ok_or("Aptoide metadata has no download URL")?;
+    let size = file.get("filesize").and_then(|v| v.as_u64()).unwrap_or(0);
+    let md5 = file
+        .get("md5sum")
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase);
+    let version = file
+        .get("vername")
+        .and_then(|v| v.as_str())
+        .unwrap_or("latest")
+        .to_string();
+    let signer = file
+        .get("signature")
+        .and_then(|v| v.get("owner"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(owner) = &signer
+        && !owner.to_ascii_lowercase().contains("google")
+    {
+        return Err(format!(
+            "the APK on Aptoide is not signed by Google ({owner}); refusing to install"
+        ));
+    }
+    Ok(ApkDownload {
+        url: url.to_string(),
+        version,
+        size,
+        md5,
+        signer,
+    })
+}
+
+fn md5_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Md5::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn fetch_companion_apk(package: &str) -> Result<(PathBuf, String), String> {
+    let curl = crate::sdk::which("curl").ok_or(
+        "curl is required to download the Wear companion APK (or set AVD_WEAR_COMPANION_APK to a local APK path)",
+    )?;
+    let api = format!(
+        "https://ws75.aptoide.com/api/7/app/get?package_name={}",
+        package
+    );
+    let output = std::process::Command::new(&curl)
+        .args(["-fsSL", "--max-time", "30"])
+        .arg(&api)
+        .output()
+        .map_err(|e| format!("cannot query the companion APK mirror: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not look up {package} on the APK mirror: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let info = parse_aptoide_app(&String::from_utf8_lossy(&output.stdout))?;
+    let dir = cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let safe_version: String = info
+        .version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let apk = dir.join(format!("{package}-{safe_version}.apk"));
+    let cached_ok = apk.is_file()
+        && info.size > 0
+        && std::fs::metadata(&apk).is_ok_and(|meta| meta.len() == info.size)
+        && info
+            .md5
+            .as_deref()
+            .is_none_or(|expected| md5_file(&apk).as_deref() == Some(expected));
+    if cached_ok {
+        return Ok((apk, info.version));
+    }
+    let part = apk.with_extension("apk.part");
+    let _ = std::fs::remove_file(&part);
+    let output = std::process::Command::new(&curl)
+        .args([
+            "-fL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "600",
+            "-o",
+        ])
+        .arg(&part)
+        .arg(&info.url)
+        .output()
+        .map_err(|e| format!("cannot download the companion APK: {e}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "downloading {package} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if info.size > 0 && bytes != info.size {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "downloaded {package} has the wrong size ({bytes} instead of {})",
+            info.size
+        ));
+    }
+    if let Some(expected) = &info.md5 {
+        let actual = md5_file(&part);
+        if actual.as_deref() != Some(expected.as_str()) {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!(
+                "downloaded {package} failed its MD5 check ({:?} instead of {expected})",
+                actual
+            ));
+        }
+    }
+    std::fs::rename(&part, &apk).map_err(|e| format!("cannot save {}: {e}", apk.display()))?;
+    Ok((apk, info.version))
+}
+
+/// Install a local APK on a phone with `adb install -r`. Returns adb's output.
+pub fn install_apk(sdk: &Sdk, serial: &str, apk: &Path) -> Result<String, String> {
+    if !apk.is_file() {
+        return Err(format!("APK not found: {}", apk.display()));
+    }
+    let path = apk.to_string_lossy().into_owned();
+    let output = sdk.run(sdk.adb()?, &["-s", serial, "install", "-r", &path])?;
+    if output.contains("Success") {
+        Ok(output)
+    } else {
+        Err(format!("adb install reported: {output}"))
+    }
+}
+
+/// Ensure the Wear companion APK is installed on the phone, downloading it to the local cache
+/// (or using `AVD_WEAR_COMPANION_APK`) when the phone does not have it.
+pub fn ensure_companion_installed(
+    sdk: &Sdk,
+    phone_serial: &str,
+    package: &str,
+) -> Result<String, String> {
+    if package_installed(sdk, phone_serial, package) {
+        return Ok(String::new());
+    }
+    let (apk, source) = if let Some(path) = std::env::var_os("AVD_WEAR_COMPANION_APK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        (path, "local APK".to_string())
+    } else {
+        let (path, version) = fetch_companion_apk(package)?;
+        (path, format!("APK {version} from the Aptoide mirror"))
+    };
+    install_apk(sdk, phone_serial, &apk)?;
+    if !package_installed(sdk, phone_serial, package) {
+        return Err(format!(
+            "installed {package} from {}, but the phone still does not list it",
+            apk.display()
+        ));
+    }
+    Ok(format!("Installed {package} ({source})."))
+}
+
 /// Pair a Wear device (usually a Wear OS emulator) with a phone (physical phone or emulator).
 /// Both serials must be online. `wear_name` is the watch AVD name when the watch is an
 /// emulator (used by the companion app's EmulatorActivity), or empty for a physical watch.
@@ -269,7 +488,19 @@ pub fn pair_wearable(
         }
     }
 
-    let (companion, companion_installed) = companion_app(sdk, phone_serial, wear_serial);
+    let (companion, mut companion_installed) = companion_app(sdk, phone_serial, wear_serial);
+    let mut install_note = String::new();
+    if !companion_installed && is_package_name(&companion) {
+        match ensure_companion_installed(sdk, phone_serial, &companion) {
+            Ok(note) => {
+                install_note = note;
+                companion_installed = package_installed(sdk, phone_serial, &companion);
+            }
+            Err(_) => {
+                // Fall through to the Play Store hint below if the APK could not be installed.
+            }
+        }
+    }
     let mut wear_node = node_id(sdk, wear_serial);
     refresh_watch_connection(sdk, wear_serial, &wear_node);
     if wear_node.is_empty() {
@@ -305,7 +536,7 @@ pub fn pair_wearable(
             ),
         );
         return Err(format!(
-            "The Wear companion app ({companion}) is not installed on the phone. Install it (the Play Store page was opened on the phone if available) and pair again. The ADB bridge is already set up on port {host_port}."
+            "The Wear companion app ({companion}) is not installed and could not be downloaded as an APK (install curl or set AVD_WEAR_COMPANION_APK). Opened the Play Store page on the phone if available. The ADB bridge is already set up on port {host_port}."
         ));
     }
 
@@ -344,15 +575,27 @@ pub fn pair_wearable(
         }
         std::thread::sleep(Duration::from_millis(1000));
     }
+    // The companion app may open a Google sign-in screen after triggering the pairing; the
+    // Wearable pairing itself lives in Google Play services, so close the app and return to
+    // the home screen instead of leaving that prompt in front of the user.
+    if launched_emulator_activity {
+        let _ = shell(sdk, phone_serial, &format!("am force-stop {companion}"));
+        let _ = shell(sdk, phone_serial, "input keyevent KEYCODE_HOME");
+    }
+    let prefix = if install_note.is_empty() {
+        String::new()
+    } else {
+        format!("{install_note} ")
+    };
     let message = if paired {
-        format!("Paired with {companion} over ADB bridge port {host_port}.")
+        format!("{prefix}Paired with {companion} over ADB bridge port {host_port}.")
     } else if launched_emulator_activity {
         format!(
-            "Pairing request sent to the phone ({companion}). Confirm the pairing prompt on the phone; the emulator bridge is active on port {host_port}."
+            "{prefix}Pairing request sent to the phone ({companion}). Confirm the pairing prompt on the phone; the emulator bridge is active on port {host_port}."
         )
     } else {
         format!(
-            "Opened {companion} on the phone. Follow the pairing prompt there; the emulator bridge is active on port {host_port}."
+            "{prefix}Opened {companion} on the phone. Follow the pairing prompt there; the emulator bridge is active on port {host_port}."
         )
     };
     Ok(WearPairStatus {
@@ -420,6 +663,31 @@ mod tests {
             ..Default::default()
         };
         assert!(!avd_is_wear(&phone));
+    }
+
+    #[test]
+    fn parses_aptoide_metadata_and_rejects_non_google_signers() {
+        let json = r#"{"nodes":{"meta":{"data":{"file":{
+            "vername":"5.2.0.1030635967","filesize":71907973,
+            "md5sum":"8AD43FEA0731FE27A2B92C96A011B4D5",
+            "path":"https://pool.apk.aptoide.com/example.apk",
+            "signature":{"owner":"CN=Android, OU=Android, O=Google Inc., L=Mountain View, ST=California, C=US"}
+        }}}}}"#;
+        let info = parse_aptoide_app(json).unwrap();
+        assert_eq!(info.version, "5.2.0.1030635967");
+        assert_eq!(info.size, 71907973);
+        assert_eq!(
+            info.md5.as_deref(),
+            Some("8ad43fea0731fe27a2b92c96a011b4d5")
+        );
+        assert!(info.signer.unwrap().contains("Google"));
+        let bad = json.replace("Google Inc.", "Evil Corp");
+        assert!(
+            parse_aptoide_app(&bad)
+                .unwrap_err()
+                .contains("not signed by Google")
+        );
+        assert!(parse_aptoide_app("{}").is_err());
     }
 
     #[test]
