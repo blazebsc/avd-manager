@@ -216,6 +216,31 @@ impl ComposedFrame {
     }
 }
 
+/// Number of pixels to skip at the start and end of each row of a `dw x dh` rectangle so the
+/// drawn area is clipped to a rounded rectangle of `radius` pixels. The skin layout's
+/// `display.corner_radius` describes the physical display's rounded corners; without this clip
+/// the square screen corners peek out past the bezel artwork.
+fn corner_insets(dw: usize, dh: usize, radius: f32) -> Vec<u32> {
+    let r = radius.max(0.0).min(dw as f32 / 2.0).min(dh as f32 / 2.0);
+    let mut insets = vec![0u32; dh];
+    if r <= 0.0 {
+        return insets;
+    }
+    for (y, inset) in insets.iter_mut().enumerate() {
+        let py = y as f32 + 0.5;
+        let dy = if py < r {
+            r - py
+        } else if py > dh as f32 - r {
+            py - (dh as f32 - r)
+        } else {
+            continue;
+        };
+        let inside = (r * r - dy * dy).max(0.0).sqrt();
+        *inset = ((r - inside).ceil() as u32).min(dw as u32 / 2);
+    }
+    insets
+}
+
 /// Reusable renderer for live frames of one skin: caches the resized background and foreground
 /// overlay and scales each screen frame with a box filter, so repeated frames are fast enough
 /// for live preview (the one-shot `Skin::compose` re-resizes the whole bezel every time).
@@ -235,6 +260,8 @@ struct PreparedSkin {
     background: Vec<u8>,
     /// Non-transparent foreground pixels as (canvas byte offset, RGBA).
     foreground: Vec<(usize, [u8; 4])>,
+    /// Per-row horizontal inset (in destination pixels) for the rounded display corners.
+    insets: Vec<u32>,
     screen_rect: (f32, f32, f32, f32),
 }
 
@@ -262,6 +289,8 @@ impl SkinRenderer {
         let dh = ((layout.display_height as f32 * scale).round() as u32).max(1);
         let background =
             image::imageops::resize(&self.skin.background, cw, ch, FilterType::Triangle).into_raw();
+        let radius = layout.corner_radius as f32 * (dw as f32 / layout.display_width.max(1) as f32);
+        let insets = corner_insets(dw as usize, dh as usize, radius);
         let mut foreground = Vec::new();
         if let Some(fg) = &self.skin.foreground {
             let resized = if fg.dimensions() == (dw, dh) {
@@ -275,7 +304,11 @@ impl SkinRenderer {
                 if cy < 0 || cy >= ch as i32 {
                     continue;
                 }
-                for x in 0..dw as i32 {
+                // Clip the mask to the rounded display: outside it the background frame
+                // already has the correct bezel art, and drawing the mask's own slightly
+                // different bezel ring over it leaves seams in the corners.
+                let inset = insets.get(y as usize).copied().unwrap_or(0) as i32;
+                for x in inset..(dw as i32 - inset).max(0) {
                     let cx = dx + x;
                     if cx < 0 || cx >= cw as i32 {
                         continue;
@@ -304,6 +337,7 @@ impl SkinRenderer {
             dh,
             background,
             foreground,
+            insets,
             screen_rect,
         });
         self.cached_height = Some(target_height);
@@ -347,6 +381,7 @@ impl SkinRenderer {
             prepared.dy,
             prepared.dw as usize,
             prepared.dh as usize,
+            &prepared.insets,
         );
         for (offset, rgba) in &prepared.foreground {
             blend_pixel(&mut canvas, *offset, *rgba);
@@ -377,6 +412,7 @@ fn blit_downscale(
     dy: i32,
     dw: usize,
     dh: usize,
+    insets: &[u32],
 ) {
     if dw == 0 || dh == 0 || sw == 0 || sh == 0 {
         return;
@@ -403,7 +439,11 @@ fn blit_downscale(
         }
         let ny = (y1 - y0) as u32;
         let row_base = cy as usize * cw * 4;
+        let inset = insets.get(yi).copied().unwrap_or(0) as usize;
         for (xi, &(x0, x1)) in xs.iter().enumerate() {
+            if xi < inset || xi >= dw.saturating_sub(inset) {
+                continue;
+            }
             let cx = dx + xi as i32;
             if cx < 0 || cx >= cw as i32 {
                 continue;
@@ -431,28 +471,26 @@ fn blit_downscale(
     }
 }
 
-/// Alpha-blend one RGBA pixel onto a canvas pixel (same result as `Skin::over`).
+/// Blend a foreground-mask RGBA pixel over a canvas pixel without changing the canvas alpha.
+/// The existing alpha is the phone silhouette (background or screen); a mask sample that lies
+/// outside it must not add new opaque pixels (which would show as square corner artefacts).
 fn blend_pixel(canvas: &mut [u8], offset: usize, rgba: [u8; 4]) {
     let sa = rgba[3] as u32;
-    if sa == 0 {
+    let da = canvas[offset + 3] as u32;
+    if sa == 0 || da == 0 {
         return;
     }
     if sa == 255 {
-        canvas[offset..offset + 4].copy_from_slice(&rgba);
+        canvas[offset] = rgba[0];
+        canvas[offset + 1] = rgba[1];
+        canvas[offset + 2] = rgba[2];
         return;
     }
-    let da = canvas[offset + 3] as u32;
     let inv = 255 - sa;
-    let out_a = sa * 255 + da * inv;
-    if out_a == 0 {
-        canvas[offset..offset + 4].copy_from_slice(&[0, 0, 0, 0]);
-        return;
-    }
     for c in 0..3 {
-        let v = (rgba[c] as u32 * sa * 255 + canvas[offset + c] as u32 * da * inv) / out_a;
-        canvas[offset + c] = v.min(255) as u8;
+        canvas[offset + c] =
+            ((rgba[c] as u32 * sa + canvas[offset + c] as u32 * inv + 127) / 255) as u8;
     }
-    canvas[offset + 3] = ((out_a + 127) / 255) as u8;
 }
 
 fn load_rgba(path: &Path) -> Result<RgbaImage, String> {
@@ -524,7 +562,17 @@ impl Skin {
         (out, dw, dh)
     }
 
-    fn over(canvas: &mut [u8], cw: u32, ch: u32, src: &RgbaImage, x0: i32, y0: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn over(
+        canvas: &mut [u8],
+        cw: u32,
+        ch: u32,
+        src: &RgbaImage,
+        x0: i32,
+        y0: i32,
+        only_over_existing: bool,
+        clip_insets: Option<&[u32]>,
+    ) {
         let (sw, sh) = src.dimensions();
         let raw = src.as_raw();
         for y in 0..sh as i32 {
@@ -532,7 +580,10 @@ impl Skin {
             if cy < 0 || cy >= ch as i32 {
                 continue;
             }
-            for x in 0..sw as i32 {
+            let inset = clip_insets
+                .and_then(|insets| insets.get(y as usize).copied())
+                .unwrap_or(0);
+            for x in inset as i32..(sw as i32 - inset as i32).max(0) {
                 let cx = x0 + x;
                 if cx < 0 || cx >= cw as i32 {
                     continue;
@@ -543,6 +594,21 @@ impl Skin {
                     continue;
                 }
                 let d = ((cy as u32 * cw + cx as u32) * 4) as usize;
+                if only_over_existing {
+                    let da = canvas[d + 3] as u32;
+                    if da == 0 {
+                        continue;
+                    }
+                    // Blend the mask colour into the existing silhouette without changing its
+                    // alpha, so mask pixels outside the bezel artwork cannot add opacity.
+                    let inv = 255 - sa;
+                    for c in 0..3 {
+                        canvas[d + c] =
+                            ((raw[s + c] as u32 * sa + canvas[d + c] as u32 * inv + 127) / 255)
+                                as u8;
+                    }
+                    continue;
+                }
                 if sa == 255 {
                     canvas[d..d + 4].copy_from_slice(&raw[s..s + 4]);
                 } else {
@@ -606,12 +672,16 @@ impl Skin {
             .ok_or("rotated frame buffer has an invalid size")?;
         let screen_scaled = image::imageops::resize(&screen_img, dw, dh, FilterType::Triangle);
         let mut canvas = vec![0u8; (cw * ch * 4) as usize];
+        let radius = self.layout.corner_radius as f32
+            * (dw as f32 / self.layout.display_width.max(1) as f32);
+        let insets = corner_insets(dw as usize, dh as usize, radius);
         for y in 0..dh {
             let cy = dy + y as i32;
             if cy < 0 || cy >= ch as i32 {
                 continue;
             }
-            for x in 0..dw {
+            let inset = insets[y as usize];
+            for x in inset..dw.saturating_sub(inset) {
                 let cx = dx + x as i32;
                 if cx < 0 || cx >= cw as i32 {
                     continue;
@@ -622,14 +692,17 @@ impl Skin {
             }
         }
         let bg = image::imageops::resize(&self.background, cw, ch, FilterType::Triangle);
-        Self::over(&mut canvas, cw, ch, &bg, 0, 0);
+        Self::over(&mut canvas, cw, ch, &bg, 0, 0, false, None);
         if let Some(foreground) = &self.foreground {
             let fg = if foreground.dimensions() == (dw, dh) {
                 foreground.clone()
             } else {
                 image::imageops::resize(foreground, dw, dh, FilterType::Triangle)
             };
-            Self::over(&mut canvas, cw, ch, &fg, dx, dy);
+            // The foreground mask covers the camera cutout and rounded screen corners inside
+            // the display; clip it to the rounded display so its own bezel ring is not drawn
+            // over the background frame.
+            Self::over(&mut canvas, cw, ch, &fg, dx, dy, true, Some(&insets));
         }
         // Screen rectangle in the pre-rotation composite, as floats.
         let mut rect = (dx as f32, dy as f32, dw as f32, dh as f32);
@@ -954,8 +1027,90 @@ layouts {
         assert_eq!(raw.rgba.len(), raw.width as usize * raw.height as usize * 4);
         let skin = Skin::load(&sdk.root.join("skins/pixel_10"), (raw.width, raw.height)).unwrap();
         let mut renderer = SkinRenderer::new(skin);
-        let composed = renderer.render(&raw, 640).expect("render live frame");
-        assert_eq!(composed.height, 640);
+        let composed = renderer.render(&raw, 1322).expect("render live frame");
+        assert_eq!(composed.height, 1322);
         assert!(composed.pointer_to_device(0.5, 0.5).is_some());
+        image::RgbaImage::from_raw(composed.width, composed.height, composed.rgba.clone())
+            .unwrap()
+            .save("/tmp/opencode/live_grpc.png")
+            .unwrap();
+    }
+
+    #[test]
+    fn display_corner_radius_is_clipped_in_composition() {
+        let _ = corner_insets(0, 0, 0.0);
+        let insets = corner_insets(10, 10, 4.0);
+        assert!(insets[0] > 0, "top row is clipped");
+        assert_eq!(insets[5], 0, "middle rows are unclipped");
+        assert!(insets[9] > 0, "bottom row is clipped");
+        let dir = temp_skin("rounded");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("layout"),
+            r#"parts {
+  device { display { width 4 height 6 corner_radius 2 } }
+  portrait { background { image back.png } }
+}
+layouts {
+  portrait {
+    width 8
+    height 10
+    part1 { name portrait x 0 y 0 }
+    part2 { name device x 2 y 2 }
+  }
+}
+"#,
+        )
+        .unwrap();
+        image::RgbaImage::from_pixel(8, 10, image::Rgba([20, 40, 200, 0]))
+            .save(dir.join("back.png"))
+            .unwrap();
+        let skin = Skin::load(&dir, (4, 6)).unwrap();
+        let raw = RawFrame {
+            width: 4,
+            height: 6,
+            rgba: [250, 10, 10, 255].repeat(24),
+        };
+        let composed = skin.compose(&raw, 300).unwrap();
+        let mut renderer = SkinRenderer::new(skin);
+        let fast = renderer.render(&raw, 300).unwrap();
+        for frame in [&composed, &fast] {
+            let (rx, ry, rw, rh) = frame.screen_rect;
+            let x0 = (rx * frame.width as f32) as usize;
+            let y0 = (ry * frame.height as f32) as usize;
+            let corner = (y0 * frame.width as usize + x0) * 4;
+            assert_eq!(
+                frame.rgba[corner + 3],
+                0,
+                "display corner is clipped out of the screen"
+            );
+            let cx = ((rx + rw * 0.5) * frame.width as f32) as usize;
+            let cy = ((ry + rh * 0.5) * frame.height as f32) as usize;
+            let idx = (cy * frame.width as usize + cx) * 4;
+            assert_eq!(&frame.rgba[idx..idx + 3], &[250, 10, 10]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreground_mask_cannot_add_opacity_outside_the_silhouette() {
+        let mut canvas = vec![0u8; 16 * 4];
+        // Completely transparent pixel stays transparent under an opaque mask sample.
+        blend_pixel(&mut canvas, 0, [10, 20, 30, 255]);
+        assert_eq!(&canvas[0..4], &[0, 0, 0, 0]);
+        // Semi-transparent silhouette keeps its alpha, only its colour blends.
+        canvas[4..8].copy_from_slice(&[100, 100, 100, 128]);
+        blend_pixel(&mut canvas, 4, [200, 0, 0, 255]);
+        assert_eq!(&canvas[4..8], &[200, 0, 0, 128]);
+        // Opaque screen pixel is fully recoloured by an opaque mask sample.
+        canvas[8..12].copy_from_slice(&[100, 100, 100, 255]);
+        blend_pixel(&mut canvas, 8, [50, 60, 70, 255]);
+        assert_eq!(&canvas[8..12], &[50, 60, 70, 255]);
+        // Half-transparent mask blends colour and leaves alpha alone.
+        canvas[12..16].copy_from_slice(&[0, 0, 0, 255]);
+        blend_pixel(&mut canvas, 12, [255, 0, 0, 128]);
+        assert_eq!(canvas[12], 128);
+        assert_eq!(canvas[13], 0);
+        assert_eq!(canvas[15], 255);
     }
 }
