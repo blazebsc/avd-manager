@@ -2135,8 +2135,11 @@ mod tests {
         rt.update(|s, _| scene_packages(s));
         rt.frame(0.0);
         assert!(
-            rt.find("install-system-images;android-36;google_apis_playstore;x86_64")
-                .is_some(),
+            rt.find(&format!(
+                "install-system-images;android-36;google_apis_playstore;{}",
+                packages::host_abi()
+            ))
+            .is_some(),
             "downloadable image has an Install button"
         );
         assert!(

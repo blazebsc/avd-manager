@@ -1953,14 +1953,15 @@ pub fn demo_images() -> Vec<packages::SystemImage> {
         ("android-35", "default"),
         ("android-34", "android-desktop"),
     ];
+    let abi = packages::host_abi();
     let mut images: Vec<packages::SystemImage> = rows
         .iter()
         .map(|(api, tag)| packages::SystemImage {
-            package: format!("system-images;{api};{tag};x86_64"),
+            package: format!("system-images;{api};{tag};{abi}"),
             api: api.to_string(),
             tag: tag.to_string(),
-            abi: "x86_64".to_string(),
-            label: packages::image_label(api, tag, "x86_64"),
+            abi: abi.to_string(),
+            label: packages::image_label(api, tag, abi),
         })
         .collect();
     images.sort_by(|a, b| a.package.cmp(&b.package));
@@ -1968,65 +1969,72 @@ pub fn demo_images() -> Vec<packages::SystemImage> {
 }
 
 pub fn demo_packages() -> Vec<packages::Package> {
-    let mk = |path: &str, version: &str, description: &str, installed: bool, kind: &str| {
+    let abi = packages::host_abi();
+    let mk = |api: &str, tag: &str, version: &str, description: &str, installed: bool| {
         packages::Package {
-            path: path.to_string(),
+            path: format!("system-images;{api};{tag};{abi}"),
             version: version.to_string(),
-            description: description.to_string(),
+            description: description.replace("{abi_desc}", abi),
             installed,
-            kind: kind.to_string(),
+            kind: "system-images".to_string(),
         }
     };
+    let runtime = |path: &str, version: &str, description: &str, kind: &str| packages::Package {
+        path: path.to_string(),
+        version: version.to_string(),
+        description: description.to_string(),
+        installed: true,
+        kind: kind.to_string(),
+    };
     vec![
-        mk("emulator", "37.2.12", "Android Emulator", true, "emulator"),
-        mk(
+        runtime("emulator", "37.2.12", "Android Emulator", "emulator"),
+        runtime(
             "platform-tools",
             "37.0.1",
             "Android SDK Platform-Tools",
-            true,
             "platform-tools",
         ),
         mk(
-            "system-images;android-36;google_apis_playstore;x86_64",
+            "android-36",
+            "google_apis_playstore",
             "9",
-            "Google Play Intel x86_64 Atom System Image",
+            "Google Play {abi_desc} System Image",
             false,
-            "system-images",
         ),
         mk(
-            "system-images;android-36;google_apis;x86_64",
+            "android-36",
+            "google_apis",
             "8",
-            "Google APIs Intel x86_64 Atom System Image",
+            "Google APIs {abi_desc} System Image",
             true,
-            "system-images",
         ),
         mk(
-            "system-images;android-36;default;x86_64",
+            "android-36",
+            "default",
             "4",
-            "Intel x86_64 Atom System Image",
+            "{abi_desc} System Image",
             false,
-            "system-images",
         ),
         mk(
-            "system-images;android-35;google_apis;x86_64",
+            "android-35",
+            "google_apis",
             "8",
-            "Google APIs Intel x86_64 Atom System Image",
+            "Google APIs {abi_desc} System Image",
             false,
-            "system-images",
         ),
         mk(
-            "system-images;android-35;google_apis_playstore;x86_64",
+            "android-35",
+            "google_apis_playstore",
             "9",
-            "Google Play Intel x86_64 Atom System Image",
+            "Google Play {abi_desc} System Image",
             true,
-            "system-images",
         ),
         mk(
-            "system-images;android-34;google_apis;x86_64",
+            "android-34",
+            "google_apis",
             "7",
-            "Google APIs Intel x86_64 Atom System Image",
+            "Google APIs {abi_desc} System Image",
             false,
-            "system-images",
         ),
     ]
 }
@@ -2035,7 +2043,13 @@ fn demo_create_form() -> Form {
     let images = demo_images();
     let image = images
         .iter()
-        .position(|img| img.package == "system-images;android-37.0;google_apis;x86_64")
+        .position(|img| {
+            img.package
+                == format!(
+                    "system-images;android-37.0;google_apis;{}",
+                    packages::host_abi()
+                )
+        })
         .unwrap_or(0);
     Form {
         mode: FormMode::Create,
