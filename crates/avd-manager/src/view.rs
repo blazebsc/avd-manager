@@ -14,8 +14,8 @@ use avd_core::device::{AdbDeviceInfo, MdnsService, RunningEmulator};
 use avd_core::packages;
 
 use crate::{
-    ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, State,
-    cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
+    ActionRequest, Confirm, ConfirmKind, Control, ControlCmd, FormMode, InstallJob, PreviewQuality,
+    State, cancel_install, cancel_setup, close_control, close_form, close_packages, close_pair,
     close_selects, control_command, control_extended_controls, control_key, control_rotate,
     control_rotate_left, control_screenshot, control_scroll, map_composed_pointer,
     map_composed_pointer_clamped, open_control, open_create, open_edit, open_packages, open_pair,
@@ -44,7 +44,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let window_size = cx.window_size();
     let mut layer: Vec<El> = Vec::new();
     let body = if s.control.is_some() {
-        control_page(s, &k, window_size)
+        control_page(s, &k, window_size, cx.env().scale.max(1.0))
     } else {
         main_body(s, &k)
     };
@@ -493,7 +493,7 @@ fn setup_progress(s: &State, k: &Kit) -> El {
 
 // ---------------------------------------------------------------- live emulator control page
 
-fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
+fn control_page(s: &State, k: &Kit, window_size: (f32, f32), scale: f32) -> El {
     let Some(control) = &s.control else {
         return main_body(s, k);
     };
@@ -518,9 +518,12 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
     let avail_h = (window_size.1 - 172.0).max(200.0);
     let avail_w = (window_size.0 - 372.0 - 30.0 - 76.0).max(140.0);
     let preview_h = (avail_w / aspect).min(avail_h).max(180.0).round();
-    control
-        .target_height
-        .store(preview_h as u32, Ordering::Relaxed);
+    // Compose at the display's physical pixel density (or the chosen quality) so the preview
+    // stays sharp on HiDPI screens and changes resolution dynamically as the window resizes.
+    let compose_h = (preview_h * s.preview_quality.factor(scale))
+        .round()
+        .clamp(preview_h.round(), 2560.0) as u32;
+    control.target_height.store(compose_h, Ordering::Relaxed);
     let header = row()
         .key("control-header")
         .w_full()
@@ -565,7 +568,7 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
                         ),
                 )
                 .child(
-                    text("Click the screen to tap · type and press keys from the panel")
+                    text("Click or drag the screen · keys and text are on the right")
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .truncate(),
@@ -619,7 +622,7 @@ fn control_page(s: &State, k: &Kit, window_size: (f32, f32)) -> El {
                         .gap(30.0)
                         .center_y()
                         .child(control_preview(control, k, preview_h))
-                        .child(control_panel(control, k)),
+                        .child(control_panel(control, k, s.preview_quality, compose_h)),
                 ),
         )
 }
@@ -633,6 +636,7 @@ fn control_preview(control: &Control, k: &Kit, preview_h: f32) -> El {
     let screen = match &control.frame {
         Some(pixels) => el()
             .key("device-screen")
+            .w((preview_h * aspect).round())
             .h(preview_h)
             .pixels(pixels)
             .on_drag(|s: &mut State, d: &mut Drag, _tx: &mut Tx| {
@@ -733,21 +737,26 @@ fn control_key_button(label: &str, key: &'static str, element_key: &'static str,
         .grow(1.0)
 }
 
-fn control_action_button(
+fn quality_button(
     label: &str,
+    quality: PreviewQuality,
+    current: PreviewQuality,
     element_key: &'static str,
     k: &Kit,
-    action: fn(&mut State),
 ) -> El {
     Button::new(label)
-        .variant(ButtonVariant::Outline)
-        .on_press(move |s: &mut State| action(s))
+        .variant(if quality == current {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Outline
+        })
+        .on_press(move |s: &mut State| s.preview_quality = quality)
         .build(k)
         .key(element_key)
         .grow(1.0)
 }
 
-fn control_panel(control: &Control, k: &Kit) -> El {
+fn control_panel(control: &Control, k: &Kit, quality: PreviewQuality, compose_h: u32) -> El {
     let mut panel = col().key("control-panel").w(372.0).gap(14.0);
     if let Some(error) = &control.error {
         panel = panel.child(
@@ -759,48 +768,6 @@ fn control_panel(control: &Control, k: &Kit) -> El {
                 .build(k),
         );
     }
-    panel = panel.child(control_section(
-        k,
-        "Device",
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(control_action_button(
-                "Rotate",
-                "nav-rotate",
-                k,
-                control_rotate,
-            ))
-            .child(control_action_button(
-                "Screenshot",
-                "nav-screenshot",
-                k,
-                control_screenshot,
-            ))
-            .child(control_key_button(
-                "Vol −",
-                "volume_down",
-                "nav-volume-down",
-                k,
-            ))
-            .child(control_key_button("Vol +", "volume_up", "nav-volume-up", k)),
-    ));
-    panel = panel.child(control_section(
-        k,
-        "Navigation",
-        row()
-            .w_full()
-            .gap(8.0)
-            .child(control_key_button("Back", "back", "nav-back", k))
-            .child(control_key_button("Home", "home", "nav-home", k))
-            .child(control_key_button(
-                "Recents",
-                "app_switch",
-                "nav-recents",
-                k,
-            ))
-            .child(control_key_button("Power", "power", "nav-power", k)),
-    ));
     panel = panel.child(control_section(
         k,
         "Keys and scrolling",
@@ -874,6 +841,53 @@ fn control_panel(control: &Control, k: &Kit) -> El {
                 ),
         ),
     ));
+    panel = panel.child(control_section(
+        k,
+        "Preview resolution",
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(quality_button(
+                        "Auto",
+                        PreviewQuality::Auto,
+                        quality,
+                        "quality-auto",
+                        k,
+                    ))
+                    .child(quality_button(
+                        "1×",
+                        PreviewQuality::One,
+                        quality,
+                        "quality-1",
+                        k,
+                    ))
+                    .child(quality_button(
+                        "1.5×",
+                        PreviewQuality::OneHalf,
+                        quality,
+                        "quality-1_5",
+                        k,
+                    ))
+                    .child(quality_button(
+                        "2×",
+                        PreviewQuality::Two,
+                        quality,
+                        "quality-2",
+                        k,
+                    )),
+            )
+            .child(
+                text(format!(
+                    "{compose_h} px tall · follows the window; Auto matches the display scale"
+                ))
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_faint),
+            ),
+    ));
     let (dw, dh) = control.device_size;
     let status = if dw > 0 {
         format!("{dw} × {dh} px")
@@ -884,11 +898,15 @@ fn control_panel(control: &Control, k: &Kit) -> El {
         row()
             .gap(8.0)
             .center_y()
-            .child(text("Screen").font(k.ty.small_medium).color(k.c.text_muted))
+            .child(
+                text("Device screen")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
             .child(text(status).font(k.ty.small).color(k.c.text_faint))
             .child(spacer())
             .child(
-                text("Click or drag the preview · live over emulator gRPC")
+                text("Live over emulator gRPC")
                     .font(k.ty.text_xsmall)
                     .color(k.c.text_faint),
             ),
@@ -2264,13 +2282,18 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("device-screen").is_some(), "preview pixels render");
         assert!(rt.find("device-bezel").is_some());
-        assert!(rt.find("nav-back").is_some());
+        assert!(rt.find("nav-enter").is_some());
         assert!(rt.find("nav-scroll-down").is_some());
         assert!(rt.find("control-type").is_some());
-        assert!(rt.find("nav-rotate").is_some());
-        assert!(rt.find("nav-screenshot").is_some());
-        assert!(rt.find("nav-volume-down").is_some());
-        assert!(rt.find("nav-volume-up").is_some());
+        assert!(
+            rt.find("nav-back").is_none(),
+            "toolbar controls are not duplicated in the side panel"
+        );
+        assert!(rt.find("nav-rotate").is_none());
+        assert!(rt.find("nav-screenshot").is_none());
+        assert!(rt.find("nav-volume-down").is_none());
+        assert!(rt.find("quality-auto").is_some());
+        assert!(rt.find("quality-2").is_some());
         assert!(rt.find("tb-power").is_some());
         assert!(rt.find("tb-rotate-left").is_some());
         assert!(
@@ -2297,6 +2320,45 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.control.is_none());
         assert!(rt.find("new-avd").is_some());
+    }
+
+    #[test]
+    fn preview_quality_controls_change_the_compose_height() {
+        let mut rt = build_app().headless_runtime((940.0, 680.0), Env::new(true, 1.5));
+        rt.update(|s, _| crate::scene_control(s));
+        rt.frame(0.0);
+        let auto = rt
+            .state
+            .control
+            .as_ref()
+            .unwrap()
+            .target_height
+            .load(Ordering::Relaxed);
+        assert!(auto > 508, "Auto follows the 1.5 display scale: {auto}");
+        click(&mut rt, "quality-2");
+        rt.frame(0.0);
+        assert_eq!(rt.state.preview_quality, crate::PreviewQuality::Two);
+        let two = rt
+            .state
+            .control
+            .as_ref()
+            .unwrap()
+            .target_height
+            .load(Ordering::Relaxed);
+        assert!(
+            two > auto,
+            "2× is sharper than Auto at 1.5 scale: {two} vs {auto}"
+        );
+        click(&mut rt, "quality-1");
+        rt.frame(0.0);
+        let one = rt
+            .state
+            .control
+            .as_ref()
+            .unwrap()
+            .target_height
+            .load(Ordering::Relaxed);
+        assert!(one < auto, "1× is faster than Auto: {one} vs {auto}");
     }
 
     #[test]

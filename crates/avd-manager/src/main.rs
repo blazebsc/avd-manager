@@ -279,6 +279,27 @@ pub enum ControlCmd {
     TouchUp(i32, i32),
 }
 
+/// Preview compositing resolution. `Auto` matches the display's physical pixels (so HiDPI
+/// screens stay crisp); the fixed choices let users pick a sharper or faster preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewQuality {
+    Auto,
+    One,
+    OneHalf,
+    Two,
+}
+
+impl PreviewQuality {
+    pub fn factor(self, display_scale: f32) -> f32 {
+        match self {
+            PreviewQuality::Auto => display_scale.max(1.0),
+            PreviewQuality::One => 1.0,
+            PreviewQuality::OneHalf => 1.5,
+            PreviewQuality::Two => 2.0,
+        }
+    }
+}
+
 pub struct PairForm {
     pub address: TextEdit,
     pub code: TextEdit,
@@ -340,6 +361,8 @@ pub struct State {
     pub pending_control: Option<String>,
     /// Whether a pointer gesture on the live preview has started a device touch.
     pub preview_touch_active: bool,
+    /// Preview compositing resolution (Auto follows the display scale).
+    pub preview_quality: PreviewQuality,
 
     pub pair: Option<PairForm>,
     pub pair_action: Latest<Result<String, String>>,
@@ -409,6 +432,7 @@ impl Default for State {
             starting: Vec::new(),
             pending_control: None,
             preview_touch_active: false,
+            preview_quality: PreviewQuality::Auto,
             pair: None,
             pair_action: Latest::default(),
             setup_job: None,
@@ -649,20 +673,27 @@ fn publish_screen(
     }
 }
 
-fn wait_for_nudge(nudge: &Arc<(Mutex<bool>, Condvar)>, stop: &AtomicBool, timeout: Duration) {
-    if timeout.is_zero() {
-        return;
-    }
+fn wait_for_nudge(
+    nudge: &Arc<(Mutex<bool>, Condvar)>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> bool {
     let (lock, cv) = &**nudge;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut guard, _) = cv
-        .wait_timeout_while(guard, timeout, |flag| {
+    let mut guard = if timeout.is_zero() {
+        guard
+    } else {
+        cv.wait_timeout_while(guard, timeout, |flag| {
             !*flag && !stop.load(Ordering::Relaxed)
         })
-        .unwrap_or_else(|e| e.into_inner());
-    if *guard {
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+    };
+    let nudged = *guard;
+    if nudged {
         *guard = false;
     }
+    nudged
 }
 
 type Composed = (u32, u32, Vec<u8>, (f32, f32, f32, f32));
@@ -784,6 +815,9 @@ pub fn open_control(s: &mut State, key: &str) {
             {
                 let mut last: Option<(u32, u32, Vec<u8>, u32)> = None;
                 let mut errors = 0u8;
+                // After input, poll a few times 10 ms apart so the first post-input frame is
+                // picked up as soon as the emulator draws it instead of waiting an idle period.
+                let mut fast_polls = 0u8;
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -805,13 +839,25 @@ pub fn open_control(s: &mut State, key: &str) {
                                     return;
                                 }
                                 last = Some((raw.width, raw.height, raw.rgba, height));
+                                fast_polls = 0;
                             }
                             let period = if same {
-                                Duration::from_millis(55)
+                                if fast_polls > 0 {
+                                    fast_polls -= 1;
+                                    Duration::from_millis(10)
+                                } else {
+                                    Duration::from_millis(55)
+                                }
                             } else {
-                                Duration::from_millis(35)
+                                Duration::from_millis(32)
                             };
-                            wait_for_nudge(&nudge, &stop, period.saturating_sub(started.elapsed()));
+                            if wait_for_nudge(
+                                &nudge,
+                                &stop,
+                                period.saturating_sub(started.elapsed()),
+                            ) {
+                                fast_polls = 5;
+                            }
                         }
                         Err(_) => {
                             errors += 1;
@@ -865,7 +911,12 @@ pub fn open_control(s: &mut State, key: &str) {
         let waker = waker.clone();
         std::thread::spawn(move || {
             let mut session: Option<device::InputSession> = None;
-            let mut grpc_client: Option<avd_core::emulator_grpc::EmulatorClient> = None;
+            let mut grpc_client: Option<avd_core::emulator_grpc::EmulatorClient> =
+                if avd_name.is_empty() {
+                    None
+                } else {
+                    avd_core::emulator_grpc::EmulatorClient::connect(&sdk, &avd_name, &serial).ok()
+                };
             let mut touch_active = false;
             let mut touch_start = (0i32, 0i32);
             let mut touch_via_grpc = false;

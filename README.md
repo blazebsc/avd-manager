@@ -54,6 +54,10 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   Recents, Screenshot and **Extended Controls**. The side panel adds Enter, Delete, Tab, Esc,
   Scroll up/down, and text or text + Enter. **Stop emulator** (or **Disconnect** for a Wi-Fi
   device) and **← Devices** are in the header.
+- **Preview resolution**: the preview composes at the window's height times the display's
+  physical pixel scale (`Cx::env().scale`), so it stays crisp on HiDPI screens and recomposes
+  whenever the window is resized. The **Preview resolution** buttons on the control page let you
+  override it: **Auto** (display scale), **1×** (fastest), **1.5×** or **2×** (sharpest).
 - **Native Extended Controls (same as Android Studio)**: GUI-started emulators run with their Qt
   window hidden and a loopback gRPC endpoint (`-qt-hide-window -grpc <port> -grpc-use-token`).
   **Extended Controls** calls `UiController/ShowExtendedControls` over that endpoint, exactly like
@@ -64,7 +68,8 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   built-in gRPC endpoint. The control page polls RGBA frames with `getScreenshot` and sends taps
   and drags with `sendTouch`, so the preview runs at roughly 25 fps when the screen changes and
   reacts to input immediately (the capture loop is woken by every touch); the bezel is cached
-  and only the screen pixels are rescaled per frame with a box filter. Keys, text and scroll
+  and only the screen pixels are rescaled per frame with a box filter. Frames are composed at
+  the window height times the display scale (or the chosen preview quality), capped at 2560 px. Keys, text and scroll
   buttons still go through one persistent `adb shell` per device, with one-shot adb commands as
   fallback. Physical phones and emulators without the gRPC endpoint fall back to
   `adb exec-out screencap` (about once a second) and `input tap` / `input swipe`.
@@ -379,7 +384,7 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
 - The GUI runs on Linux, macOS and Windows; release archives are built by
   `.github/workflows/release.yml` for all three platforms.
 - Emulators started from AVD Manager stream through the emulator's gRPC endpoint at about
-  25 fps while the screen changes, with instant touch input. Physical phones and emulators started
+  25 to 30 fps while the screen changes, with instant touch input. Physical phones and emulators started
   with `-no-window` fall back to `adb exec-out screencap` (about once a second); use `scrcpy` for
   60 fps mirroring of physical phones. Taps, keys, scrolls and typing are sent immediately
   regardless of the preview frame rate.
