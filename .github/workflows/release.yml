@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+          - os: macos-15-intel
+            platform: macos-x86_64
+          - os: macos-latest
+            platform: macos-arm64
+          - os: windows-latest
+            platform: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System dependencies (Linux, Rune)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libvulkan-dev mesa-vulkan-drivers
+      - name: Build
+        run: cargo build --release --workspace --locked
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="avd-manager-${RELEASE_TAG}-${{ matrix.platform }}"
+          mkdir -p "dist/${dir}"
+          cp target/release/avd-manager target/release/avd-mcp "dist/${dir}/"
+          cp README.md LICENSE "dist/${dir}/"
+          cp -r skills "dist/${dir}/"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            mkdir -p "dist/${dir}/data"
+            cp data/io.github.blazebsc.AvdManager.desktop data/io.github.blazebsc.AvdManager.svg "dist/${dir}/data/"
+          fi
+          tar -C dist -czf "dist/${dir}.tar.gz" "${dir}"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "avd-manager-$env:RELEASE_TAG-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path "dist/$dir" | Out-Null
+          Copy-Item target/release/avd-manager.exe "dist/$dir/"
+          Copy-Item target/release/avd-mcp.exe "dist/$dir/"
+          Copy-Item README.md, LICENSE "dist/$dir/"
+          Copy-Item -Recurse skills "dist/$dir/skills"
+          Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release-assets/* --clobber
+          else
+            gh release create "$tag" release-assets/* \
+              --title "AVD Manager $tag" \
+              --generate-notes \
+              --target "$GITHUB_SHA"
+          fi

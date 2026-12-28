@@ -577,7 +577,7 @@ Available Packages:
     fn rejects_unsafe_package_arguments() {
         let tmp = env::temp_dir().join(format!("avd-core-pkg-test-{}", std::process::id()));
         std::fs::create_dir_all(tmp.join("emulator")).unwrap();
-        std::fs::write(tmp.join("emulator/emulator"), b"x").unwrap();
+        std::fs::write(crate::sdk::emulator_path(&tmp), b"x").unwrap();
         let sdk = Sdk::from_root(&tmp).unwrap();
         assert!(install_package(&sdk, "--sdk_root=/tmp", None, &mut |_| {}).is_err());
         assert!(install_package(&sdk, "two words", None, &mut |_| {}).is_err());

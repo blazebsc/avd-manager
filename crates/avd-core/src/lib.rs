@@ -7,6 +7,7 @@
 pub mod apk;
 pub mod avd;
 pub mod device;
+pub mod emulator_grpc;
 pub mod packages;
 pub mod sdk;
 pub mod setup;

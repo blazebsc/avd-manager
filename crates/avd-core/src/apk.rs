@@ -99,7 +99,6 @@ pub fn apk_info(apk: &Path) -> Result<ApkInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn parses_permission_lists() {
@@ -115,7 +114,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn inspects_an_apk_through_apkanalyzer() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = std::env::temp_dir().join(format!("avd-core-apk-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();

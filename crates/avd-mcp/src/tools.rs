@@ -256,6 +256,7 @@ pub fn tool_specs() -> Vec<Value> {
                 "name": {"type": "string"},
                 "cold": {"type": "boolean", "description": "Cold boot: ignore saved snapshot (-no-snapshot-load)."},
                 "headless": {"type": "boolean", "description": "Run without a window (-no-window), ideal for agents and CI."},
+                "hidden_window": {"type": "boolean", "description": "Keep the Qt window hidden but start the loopback gRPC endpoint so the native Extended Controls window can be opened, like Android Studio's Running Devices."},
                 "wipe": {"type": "boolean", "description": "Wipe user data before starting (implies cold)."},
                 "wait_boot": {"type": "boolean", "description": "Wait until sys.boot_completed=1 (default true)."},
                 "timeout_s": {"type": "integer", "description": "Boot timeout in seconds (default 180)."},
@@ -920,12 +921,12 @@ pub fn tool_specs() -> Vec<Value> {
     // --- environment setup (end-to-end provisioning)
     add(
         "env_check",
-        "Check whether this machine can run Android emulators: SDK root and tools (sdkmanager/avdmanager/adb/emulator), Java, /dev/kvm, curl, unzip, free disk, host ABI, installed images, AVD count and the suggested next step (bootstrap_sdk, install_runtime, install_image, create_avd or ready). Returns JSON.",
+        "Check whether this machine can run Android emulators: SDK root and tools (sdkmanager/avdmanager/adb/emulator), Java, hardware acceleration (KVM, Hypervisor.framework or WHPX/AEHD), curl, free disk, host ABI, installed images, AVD count and the suggested next step (bootstrap_sdk, install_runtime, install_image, create_avd or ready). Returns JSON.",
         schema(json!({}), &[]),
     );
     add(
         "sdk_bootstrap",
-        "Install Google's Android SDK command-line tools into the SDK root (default: $ANDROID_HOME, $ANDROID_SDK_ROOT or ~/Android/Sdk) by downloading the official zip from dl.google.com and unpacking it into cmdline-tools/latest. Needs curl and unzip. Returns JSON.",
+        "Install Google's Android SDK command-line tools into the SDK root (default: $ANDROID_HOME, $ANDROID_SDK_ROOT or the platform SDK folder) by downloading the official zip for this OS from dl.google.com and unpacking it into cmdline-tools/latest (zip extraction is built in). Needs curl. Returns JSON.",
         schema(
             json!({ "root": {"type": "string", "description": "Optional SDK root folder (default: the standard SDK location)."} }),
             &[],
@@ -949,6 +950,7 @@ pub fn tool_specs() -> Vec<Value> {
                 "disk_gb": {"type": "integer", "description": "Internal storage in GB for a new AVD (default 8)."},
                 "start": {"type": "boolean", "description": "Boot the AVD when setup finishes (default true)."},
                 "headless": {"type": "boolean", "description": "Boot without a window (default true)."},
+                "hidden_window": {"type": "boolean", "description": "Keep the Qt window hidden but start gRPC so the native Extended Controls window works."},
                 "timeout_s": {"type": "integer", "description": "Boot timeout in seconds (default 240)."},
                 "root": {"type": "string", "description": "Optional SDK root to install into (default: the standard SDK location)."},
             }),
@@ -1637,6 +1639,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
             let options = LaunchOptions {
                 cold: opt_bool(args, "cold", false) || wipe,
                 headless: opt_bool(args, "headless", false),
+                hidden_window: opt_bool(args, "hidden_window", false),
                 extra: Vec::new(),
             };
             let pid = avd::start_avd(&sdk, &name, &options)?;
@@ -1661,6 +1664,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 "booted": true,
                 "elapsed_ms": boot.elapsed_ms,
                 "headless": options.headless,
+                "hidden_window": options.hidden_window,
             })))
         }
         "avd_stop" => {
@@ -1806,7 +1810,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 "found": false,
                 "host_abi": packages::host_abi(),
                 "hint": SDK_MISSING,
-                "searched": ["$ANDROID_HOME", "$ANDROID_SDK_ROOT", "emulator on $PATH", "~/Android/Sdk", "/opt/android-sdk"],
+                "searched": ["$ANDROID_HOME", "$ANDROID_SDK_ROOT", "emulator on $PATH", "~/Android/Sdk", "~/Library/Android/sdk", "%LOCALAPPDATA%/Android/Sdk", "/opt/android-sdk"],
             }))),
         },
         "device_profiles" => {
@@ -2742,6 +2746,7 @@ pub fn dispatch(host: &mut Host, name: &str, args: &Value) -> Result<Outcome, St
                 disk_gb: opt_u32(args, "disk_gb"),
                 start: opt_bool(args, "start", true),
                 headless: opt_bool(args, "headless", true),
+                hidden_window: opt_bool(args, "hidden_window", false),
                 boot_timeout_s: opt_u64(args, "timeout_s", 240),
             };
             let mut tail: Vec<String> = Vec::new();

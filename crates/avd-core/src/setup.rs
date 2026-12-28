@@ -1,6 +1,7 @@
 //! Environment checks and end-to-end setup: download the Android command-line tools, install
 //! the emulator, platform-tools and a system image, create an AVD and boot it.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,18 +13,11 @@ use crate::avd::{self, CreateAvd, LaunchOptions};
 use crate::packages;
 use crate::sdk::{self, Sdk};
 
-/// Where the SDK lives (or should live): `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, else
-/// `~/Android/Sdk`.
+/// Where the SDK lives (or should live): `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, else the
+/// platform default (`~/Library/Android/sdk` on macOS, `%LOCALAPPDATA%\Android\Sdk` on
+/// Windows, `~/Android/Sdk` on Linux).
 pub fn default_sdk_root() -> PathBuf {
-    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-            return PathBuf::from(value);
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join("Android/Sdk");
-    }
-    PathBuf::from("android-sdk")
+    sdk::default_sdk_root()
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -36,8 +30,13 @@ pub struct EnvReport {
     pub emulator: Option<String>,
     pub avd_home: String,
     pub java: Option<String>,
+    /// Whether hardware acceleration is usable (KVM on Linux, Hypervisor.framework on macOS,
+    /// WHPX/AEHD on Windows). Kept as `kvm` in JSON for backwards compatibility.
     pub kvm: bool,
+    /// Human-readable accelerator and status, e.g. `KVM (version 12) is installed and usable.`
+    pub accelerator: String,
     pub curl: bool,
+    /// Kept for backwards compatibility; zip extraction is built in and needs no `unzip`.
     pub unzip: bool,
     pub host_abi: String,
     pub disk_free_gb: Option<f64>,
@@ -61,7 +60,8 @@ fn command_line(program: &str, args: &[&str]) -> Option<String> {
     Some(text)
 }
 
-/// Free disk space in GB for the filesystem holding `path` (via `df -Pk`).
+/// Free disk space in GB for the filesystem holding `path`.
+#[cfg(not(windows))]
 pub fn free_disk_gb(path: &Path) -> Option<f64> {
     let mut probe = path.to_path_buf();
     while !probe.exists() {
@@ -73,6 +73,104 @@ pub fn free_disk_gb(path: &Path) -> Option<f64> {
     let line = output.lines().nth(1)?;
     let kb: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
     Some((kb as f64 / 1024.0 / 1024.0 * 10.0).round() / 10.0)
+}
+
+/// Free disk space in GB for the volume holding `path` (via `GetDiskFreeSpaceExW`).
+#[cfg(windows)]
+pub fn free_disk_gb(path: &Path) -> Option<f64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let wide: Vec<u16> = probe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is a valid NUL-terminated path and the out pointers are valid.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+    if ok == 0 {
+        return None;
+    }
+    Some((available as f64 / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0)
+}
+
+/// Hardware acceleration status. Uses the emulator's own `-accel-check` when the emulator is
+/// installed, otherwise the platform convention (KVM, Hypervisor.framework, WHPX/AEHD).
+fn acceleration_status(partial: Option<&Sdk>) -> (bool, String) {
+    if let Some(emulator) = partial
+        .map(|sdk| &sdk.emulator)
+        .filter(|path| path.is_file())
+        && let Ok(output) = std::process::Command::new(emulator)
+            .arg("-accel-check")
+            .stdin(Stdio::null())
+            .output()
+    {
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if let Some(pos) = lines
+            .iter()
+            .position(|line| line.trim_end_matches(':') == "accel")
+            && let Some(code) = lines.get(pos + 1).and_then(|line| line.parse::<i32>().ok())
+        {
+            let detail = lines[pos + 2..].join(" ");
+            let detail = detail.trim_end_matches('.').to_string();
+            let text = if detail.is_empty() {
+                if code == 0 {
+                    "Hardware acceleration is available".to_string()
+                } else {
+                    format!("Hardware acceleration is unavailable (code {code})")
+                }
+            } else {
+                detail
+            };
+            return (code == 0, text);
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let ok = command_line("sysctl", &["-n", "kern.hv_support"])
+            .is_some_and(|value| value.trim() == "1");
+        let text = if ok {
+            "Hypervisor.framework is available"
+        } else {
+            "Hypervisor.framework is unavailable; emulators will be very slow"
+        };
+        (ok, text.to_string())
+    } else if cfg!(windows) {
+        (
+            true,
+            "WHPX / AEHD (checked when the emulator starts)".to_string(),
+        )
+    } else {
+        let ok = Path::new("/dev/kvm").exists();
+        let text = if ok {
+            "/dev/kvm is available"
+        } else {
+            "/dev/kvm is missing; emulators will be very slow"
+        };
+        (ok, text.to_string())
+    }
 }
 
 /// Check the machine for everything an Android emulator needs.
@@ -108,6 +206,7 @@ pub fn environment_report() -> EnvReport {
     } else {
         "start_avd"
     };
+    let (kvm, accelerator) = acceleration_status(partial.as_ref());
     EnvReport {
         sdk_root: root.display().to_string(),
         sdk_found: strict.is_some(),
@@ -132,9 +231,11 @@ pub fn environment_report() -> EnvReport {
             .map(|s| s.avd_home.display().to_string())
             .unwrap_or_default(),
         java,
-        kvm: Path::new("/dev/kvm").exists(),
+        kvm,
+        accelerator,
         curl: sdk::which("curl").is_some(),
-        unzip: sdk::which("unzip").is_some(),
+        // Zip extraction is built in (Rust `zip` crate); keep the field for JSON compatibility.
+        unzip: true,
         host_abi: packages::host_abi().to_string(),
         disk_free_gb: free_disk_gb(&root),
         installed_images: images,
@@ -150,7 +251,7 @@ pub fn sdkmanager_under(root: &Path) -> Option<PathBuf> {
 }
 
 /// Download and extract Google's latest Android command-line tools into
-/// `<root>/cmdline-tools/latest`. Needs `curl` and `unzip` (or `wget` + `unzip`).
+/// `<root>/cmdline-tools/latest`. Needs `curl`; zip extraction is built in.
 pub fn bootstrap_cmdline_tools(
     root: &Path,
     cancel: Option<&AtomicBool>,
@@ -163,8 +264,9 @@ pub fn bootstrap_cmdline_tools(
     if cancelled() {
         return Err("cancelled".into());
     }
-    let curl = sdk::which("curl").ok_or("curl is required to download the Android command-line tools; install curl and unzip, or install the SDK manually")?;
-    let unzip = sdk::which("unzip").ok_or("unzip is required to unpack the Android command-line tools; install unzip, or install the SDK manually")?;
+    let curl = sdk::which("curl").ok_or(
+        "curl is required to download the Android command-line tools; install curl, or install the SDK manually",
+    )?;
     let repo_url = "https://dl.google.com/android/repository/repository2-3.xml";
     let tmp = root.join(".avd-manager-bootstrap");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -252,16 +354,9 @@ pub fn bootstrap_cmdline_tools(
         let extract = tmp.join("extract");
         std::fs::create_dir_all(&extract)
             .map_err(|e| format!("cannot create {}: {e}", extract.display()))?;
-        let mut unzip_cmd = std::process::Command::new(&unzip);
-        unzip_cmd
-            .arg("-q")
-            .arg("-o")
-            .arg(&zip_path)
-            .arg("-d")
-            .arg(&extract);
-        run_quiet(&mut unzip_cmd)?;
+        extract_zip(&zip_path, &extract)?;
         let extracted = extract.join("cmdline-tools");
-        if !extracted.join("bin/sdkmanager").is_file() {
+        if sdk::find_tool_in(&extracted.join("bin"), "sdkmanager").is_none() {
             return Err(
                 "the downloaded archive did not contain cmdline-tools/bin/sdkmanager".into(),
             );
@@ -313,13 +408,83 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 fn sha1_file(path: &Path) -> Option<String> {
-    let output = command_line("sha1sum", &[&path.to_string_lossy()])?;
-    output.split_whitespace().next().map(str::to_string)
+    use sha1::{Digest, Sha1};
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha1::digest(&bytes);
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Find the Linux x86_64 archive of `cmdline-tools;latest` in the SDK repository XML:
+/// Extract a zip archive into `dest`, guarding against path traversal and marking scripts
+/// executable on Unix.
+fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
+    let file =
+        File::open(zip_path).map_err(|e| format!("cannot open {}: {e}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("cannot read {}: {e}", zip_path.display()))?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|e| format!("cannot read zip entry {index}: {e}"))?;
+        let Some(relative) = entry.enclosed_name().map(|path| path.to_path_buf()) else {
+            continue;
+        };
+        let out = dest.join(&relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)
+                .map_err(|e| format!("cannot create {}: {e}", out.display()))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let mut out_file =
+            File::create(&out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+        std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| format!("cannot extract {}: {e}", out.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0)
+                || relative.components().any(|part| part.as_os_str() == "bin");
+            let mode = if executable { 0o755 } else { 0o644 };
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
+/// The host OS name the emulator uses in the SDK repository index.
+pub fn host_os_tag() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macosx",
+        "windows" => "windows",
+        _ => "linux",
+    }
+}
+
+/// The host arch name used by the SDK repository index on macOS (`x64` / `aarch64`).
+pub fn host_arch_tag() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "aarch64",
+        _ => "",
+    }
+}
+
+/// Find the archive of `cmdline-tools;latest` for this host in the SDK repository XML:
 /// returns `(file_name, sha1)`.
 pub fn find_cmdline_tools_url(xml: &str) -> Option<(String, Option<String>)> {
+    find_cmdline_tools_archive(xml, host_os_tag(), host_arch_tag())
+}
+
+/// Pick the `cmdline-tools;latest` archive matching `host_os`/`host_arch`. Archives without a
+/// `<host-arch>` element apply to every architecture on that OS.
+pub fn find_cmdline_tools_archive(
+    xml: &str,
+    host_os: &str,
+    host_arch: &str,
+) -> Option<(String, Option<String>)> {
     let start = xml.find("path=\"cmdline-tools;latest\"")?;
     let rest = &xml[start..];
     let end = rest.find("</remotePackage>").unwrap_or(rest.len());
@@ -331,23 +496,38 @@ pub fn find_cmdline_tools_url(xml: &str) -> Option<(String, Option<String>)> {
             .find("</archive>")
             .map(|p| archive_start + p + "</archive>".len())?;
         let archive = &package[archive_start..archive_end];
-        if archive.contains("<host-os>linux</host-os>") {
-            let url = archive
-                .split("<url>")
-                .nth(1)
-                .and_then(|rest| rest.split("</url>").next())
-                .map(|s| s.trim().to_string())?;
-            let checksum = archive
-                .split("<checksum type=\"sha1\">")
-                .nth(1)
-                .and_then(|rest| rest.split("</checksum>").next())
-                .map(|s| s.trim().to_string());
-            return Some((url, checksum));
-        }
         search_from = archive_end;
-        if search_from >= package.len() {
-            break;
+        if !archive.contains(&format!("<host-os>{host_os}</host-os>")) {
+            if search_from >= package.len() {
+                break;
+            }
+            continue;
         }
+        let archive_arch = archive
+            .split("<host-arch>")
+            .nth(1)
+            .and_then(|rest| rest.split("</host-arch>").next())
+            .map(str::trim);
+        if let Some(arch) = archive_arch
+            && !arch.is_empty()
+            && arch != host_arch
+        {
+            if search_from >= package.len() {
+                break;
+            }
+            continue;
+        }
+        let url = archive
+            .split("<url>")
+            .nth(1)
+            .and_then(|rest| rest.split("</url>").next())
+            .map(|s| s.trim().to_string())?;
+        let checksum = archive
+            .split("<checksum type=\"sha1\">")
+            .nth(1)
+            .and_then(|rest| rest.split("</checksum>").next())
+            .map(|s| s.trim().to_string());
+        return Some((url, checksum));
     }
     None
 }
@@ -388,7 +568,12 @@ pub struct QuickSetup {
     pub cores: Option<u32>,
     pub disk_gb: Option<u32>,
     pub start: bool,
+    /// Boot with `-no-window` (agents and CI).
     pub headless: bool,
+    /// GUI mode: keep the Qt emulator window hidden and enable the gRPC control channel
+    /// (`-qt-hide-window -grpc <port> -grpc-use-token`) so the native Extended Controls window
+    /// can be opened, exactly like Android Studio does.
+    pub hidden_window: bool,
     pub boot_timeout_s: u64,
 }
 
@@ -470,7 +655,7 @@ pub fn quick_setup(
 
     // 2. Emulator and platform-tools.
     let mut installed_any = false;
-    if !root.join("emulator/emulator").is_file() {
+    if !sdk::emulator_path(&root).is_file() {
         line(
             on_line,
             &mut log,
@@ -660,7 +845,13 @@ pub fn quick_setup(
                 &mut log,
                 &format!(
                     "Booting \"{name}\"{}…",
-                    if request.headless { " (headless)" } else { "" }
+                    if request.headless {
+                        " (headless)"
+                    } else if request.hidden_window {
+                        " (hidden window, embedded)"
+                    } else {
+                        ""
+                    }
                 ),
             );
             avd::start_avd(
@@ -669,6 +860,7 @@ pub fn quick_setup(
                 &LaunchOptions {
                     cold: created,
                     headless: request.headless,
+                    hidden_window: request.hidden_window,
                     extra: Vec::new(),
                 },
             )?;
@@ -708,7 +900,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_the_linux_cmdline_tools_archive_and_checksum() {
+    fn finds_the_cmdline_tools_archive_for_each_host() {
         let xml = r#"<sdk-repository>
   <remotePackage path="cmdline-tools;latest">
     <archives>
@@ -717,9 +909,18 @@ mod tests {
         <host-os>linux</host-os>
       </archive>
       <archive>
-        <complete><checksum type="sha1">def456</checksum><url>commandlinetools-mac_arm64-17093898_latest.zip</url></complete>
+        <complete><checksum type="sha1">def456</checksum><url>commandlinetools-mac_x86_64-17093898_latest.zip</url></complete>
+        <host-os>macosx</host-os>
+        <host-arch>x64</host-arch>
+      </archive>
+      <archive>
+        <complete><checksum type="sha1">def789</checksum><url>commandlinetools-mac_arm64-17093898_latest.zip</url></complete>
         <host-os>macosx</host-os>
         <host-arch>aarch64</host-arch>
+      </archive>
+      <archive>
+        <complete><checksum type="sha1">win123</checksum><url>commandlinetools-win-17093898_latest.zip</url></complete>
+        <host-os>windows</host-os>
       </archive>
     </archives>
   </remotePackage>
@@ -728,19 +929,43 @@ mod tests {
   </remotePackage>
 </sdk-repository>"#;
         assert_eq!(
-            find_cmdline_tools_url(xml),
+            find_cmdline_tools_archive(xml, "linux", "x64"),
             Some((
                 "commandlinetools-linux-17093898_latest.zip".into(),
                 Some("abc123".into())
             ))
         );
         assert_eq!(
+            find_cmdline_tools_archive(xml, "macosx", "x64"),
+            Some((
+                "commandlinetools-mac_x86_64-17093898_latest.zip".into(),
+                Some("def456".into())
+            ))
+        );
+        assert_eq!(
+            find_cmdline_tools_archive(xml, "macosx", "aarch64"),
+            Some((
+                "commandlinetools-mac_arm64-17093898_latest.zip".into(),
+                Some("def789".into())
+            ))
+        );
+        assert_eq!(
+            find_cmdline_tools_archive(xml, "windows", "x64"),
+            Some((
+                "commandlinetools-win-17093898_latest.zip".into(),
+                Some("win123".into())
+            ))
+        );
+        assert_eq!(
             find_cmdline_tools_url("<sdk-repository></sdk-repository>"),
             None
         );
-        // A package with no linux archive yields nothing.
-        let no_linux = xml.replace("<host-os>linux</host-os>", "<host-os>windows</host-os>");
-        assert_eq!(find_cmdline_tools_url(&no_linux), None);
+        // A package with no archive for this OS yields nothing.
+        let no_windows = xml.replace("<host-os>windows</host-os>", "<host-os>linux</host-os>");
+        assert_eq!(
+            find_cmdline_tools_archive(&no_windows, "windows", "x64"),
+            None
+        );
     }
 
     #[test]
@@ -779,13 +1004,19 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("avd-core-setup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         for path in [
-            "emulator/emulator",
-            "platform-tools/adb",
-            "cmdline-tools/latest/bin/sdkmanager",
-            "cmdline-tools/latest/bin/avdmanager",
-            "system-images/android-35/android-tv/x86_64/system.img",
-            "system-images/android-36/google_apis/x86_64/system.img",
-            "system-images/android-34/google_apis/x86_64/system.img",
+            format!("emulator/{}", sdk::host_exe("emulator")),
+            format!("platform-tools/{}", sdk::host_exe("adb")),
+            format!(
+                "cmdline-tools/latest/bin/{}",
+                sdk::tool_names("sdkmanager")[0]
+            ),
+            format!(
+                "cmdline-tools/latest/bin/{}",
+                sdk::tool_names("avdmanager")[0]
+            ),
+            "system-images/android-35/android-tv/x86_64/system.img".to_string(),
+            "system-images/android-36/google_apis/x86_64/system.img".to_string(),
+            "system-images/android-34/google_apis/x86_64/system.img".to_string(),
         ] {
             let full = tmp.join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();

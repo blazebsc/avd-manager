@@ -1,9 +1,9 @@
 # AVD Manager
 
-An end-to-end Android emulator manager and setuper for Linux, without Android Studio. It installs
-the Android SDK tools, emulator, platform-tools and system images, creates and boots AVDs, and lets
-you watch and control the running emulator, with a native GUI for humans and an MCP server for
-coding agents.
+An end-to-end Android emulator manager and setuper for Linux, macOS and Windows, without Android
+Studio. It installs the Android SDK tools, emulator, platform-tools and system images, creates and
+boots AVDs, and lets you watch and control the running emulator, with a native GUI for humans and
+an MCP server for coding agents.
 
 | Binary | What it is |
 | --- | --- |
@@ -50,18 +50,15 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   it is as tall as the window allows and shrinks to fit narrow windows. Clicks on the bezel are
   ignored and clicks on the screen map through the frame geometry to device pixels. The top
   toolbar mirrors the Android Studio emulator window: Power, Vol −, Vol +, Rotate L / Rotate R,
-  Back, Home, Recents, Screenshot and **More…**. The side panel adds Enter, Delete, Tab, Esc,
-  Scroll up/down, and text or text + Enter. **Stop emulator** (or **Disconnect** for a Wi-Fi
-  device) and **← Devices** are in the header.
-- **Extended Controls** (**More…** on the control toolbar, or the side panel) opens the Android
-  Studio emulator menu with the same tabs: Displays, Cellular (network profiles and custom
-  latency), Battery (level, charging), Camera, Location (latitude/longitude), Phone (call, end
-  call, SMS), Directional pad, Microphone, Fingerprint, Virtual sensors, Bug report, Snapshots
-  (list/save/load), Record and Playback (screenrecord MP4), Settings (dark mode, font scale,
-  animations) and Help. Actions go through the emulator console, `adb shell` or `adb`, and results
-  appear as notices or saved files in the system temp folder.
-
-![Extended Controls](docs/extended-controls.png)
+  Back, Home, Recents, Screenshot and **Extended Controls**. The side panel adds Enter, Delete,
+  Tab, Esc, Scroll up/down, and text or text + Enter. **Stop emulator** (or **Disconnect** for a
+  Wi-Fi device) and **← Devices** are in the header.
+- **Native Extended Controls (same as Android Studio)**: GUI-started emulators run with their Qt
+  window hidden and a loopback gRPC endpoint (`-qt-hide-window -grpc <port> -grpc-use-token`).
+  **Extended Controls** calls `UiController/ShowExtendedControls` over that endpoint, exactly like
+  Android Studio's Running Devices window, so the emulator's own dialog opens with every page it
+  ships with: Displays, Cellular, Battery, Camera, Location, Phone, Directional pad, Microphone,
+  Fingerprint, Virtual sensors, Bug report, Snapshots, Record and Playback, Settings and Help.
 - **Low-latency input**: input commands are queued in order (no dropped taps) and sent through
   one persistent `adb shell` per device instead of starting adb for every tap; the capture worker
   is nudged to take a fresh frame as soon as input is sent. The preview still takes about a second
@@ -78,8 +75,9 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
   and the `emulator` / `platform-tools` runtime tools, install them with `sdkmanager` (licenses are
   accepted automatically), with a progress bar and Cancel. Downloaded images appear in the New AVD
   dialog immediately.
-- **Automatic setup**: when no SDK is found, the app checks Java, `/dev/kvm`, `curl`, `unzip` and
-  free disk space, then **Set up automatically** downloads Google's command-line tools, installs the
+- **Automatic setup**: when no SDK is found, the app checks Java, hardware acceleration (KVM,
+  Hypervisor.framework or WHPX/AEHD), `curl` and free disk space, then **Set up automatically**
+  downloads the command-line tools for the current OS (zip extraction is built in), installs the
   emulator, platform-tools and a system image, creates a Pixel AVD and boots it, with a progress
   bar and Cancel. When an SDK exists but no AVDs do, **Quick setup** does the same in one click.
 
@@ -98,29 +96,43 @@ Pair a phone over Wi-Fi (Wireless debugging) or connect by IP:port. USB phones a
 
 ## Requirements
 
-- Linux with Wayland or X11 (Wayland recommended) and a Vulkan-capable GPU or software Vulkan
-  (llvmpipe) for the GUI.
-- [Rust](https://rustup.rs) 1.99 or newer (the Rune framework's minimum).
+- **Linux** (Wayland or X11, Vulkan GPU or llvmpipe), **macOS** (Metal) or **Windows** (DX12) for
+  the GUI. On Debian/Ubuntu the Rune build needs `libxkbcommon-dev libwayland-dev libvulkan-dev`.
+- [Rust](https://rustup.rs) 1.99 or newer when building from source (the Rune framework's minimum).
 - An Android SDK with `emulator`, `cmdline-tools` (`avdmanager`, `sdkmanager`) and
   `platform-tools` (`adb`), plus a system image per AVD you want to boot, or let the built-in
   setup install all of that for you. Java is needed by the SDK's `sdkmanager`/`avdmanager`
-  (OpenJDK 17+); `curl` and `unzip` are needed only for the initial command-line-tools download.
-- `/dev/kvm` for hardware-accelerated emulators (recommended; the emulator is very slow without it).
+  (OpenJDK 17+); `curl` is needed only for the initial command-line-tools download (zip extraction
+  is built in).
+- Hardware acceleration for emulators: KVM on Linux (`/dev/kvm`), Hypervisor.framework on macOS,
+  or WHPX/AEHD on Windows (recommended; the emulator is very slow without it).
 
-The SDK is found through `ANDROID_HOME`, `ANDROID_SDK_ROOT`, an `emulator` on `PATH`, or
-`~/Android/Sdk` (plus `/opt/android-sdk`). A folder counts only if it contains `emulator/emulator`.
+The SDK is found through `ANDROID_HOME`, `ANDROID_SDK_ROOT`, an `emulator` on `PATH`, or the
+platform's default folder: `~/Android/Sdk` (plus `/opt/android-sdk`) on Linux,
+`~/Library/Android/sdk` on macOS, `%LOCALAPPDATA%\Android\Sdk` on Windows. A folder counts only if
+it contains the emulator binary (`emulator/emulator` or `emulator/emulator.exe`).
+
+## Download
+
+Prebuilt archives for Linux x86_64/arm64, macOS Intel/Apple Silicon and Windows x86_64 are attached
+to [GitHub Releases](https://github.com/blazebsc/avd-manager/releases). Extract the archive for your
+platform and run `avd-manager` (`avd-manager.exe` on Windows); put the folder on `PATH` to use
+`avd-mcp` from a shell. The macOS binaries are unsigned, so the first launch may need
+right-click -> Open or `xattr -dr com.apple.quarantine avd-manager`.
 
 ## Build, run, install
 
 ```sh
 cargo build --release --workspace     # target/release/avd-manager, target/release/avd-mcp
 cargo run -p avd-manager              # launch the GUI
-make install                          # installs both binaries, .desktop entry and icon to ~/.local
+make install                          # Linux/macOS: installs both binaries to ~/.local/bin
 make uninstall
 ```
 
-`make install` respects `PREFIX` (`~/.local` by default) and `DESTDIR`. After installing, start
-**AVD Manager** from your launcher or run `avd-manager`. If your AVDs are not appearing, set
+`make install` respects `PREFIX` (`~/.local` by default) and `DESTDIR`; on Linux it also installs
+the `.desktop` entry and icon. On Windows copy `target\release\avd-manager.exe` and
+`avd-mcp.exe` wherever you like and add that folder to `PATH` if you want the CLI. After installing,
+start **AVD Manager** from your launcher or run `avd-manager`. If your AVDs are not appearing, set
 `ANDROID_HOME` (for example in your shell profile) and press **Refresh**.
 
 ### From zero to a booted emulator
@@ -258,11 +270,32 @@ shell fallback; target by text, `id:` or coordinates there. Within one MCP sessi
   editable fields key on their resource-id so typing keeps the ref. Leaving the screen frees the
   ref, and a new screen gets new refs even when resource-ids repeat (e.g. `android:id/title`).
 - **Setup** lives in `avd-core/src/setup.rs`: `environment_report` checks the SDK paths, Java,
-  `/dev/kvm`, `curl`, `unzip`, free disk space and the next step; `bootstrap_cmdline_tools` reads
-  Google's `repository2-3.xml`, picks the Linux archive of `cmdline-tools;latest`, verifies its
-  SHA-1 and unpacks it into `<root>/cmdline-tools/latest`; `quick_setup` then installs the
-  emulator, platform-tools and an image, creates the AVD and boots it, reporting progress. A
-  partial `Sdk` (`Sdk::partial`) lets `sdkmanager` run before `emulator/` exists.
+  hardware acceleration (`emulator -accel-check`, with KVM/HVF/WHPX fallbacks), `curl`, free disk
+  space (via `df` on Unix and `GetDiskFreeSpaceExW` on Windows) and the next step;
+  `bootstrap_cmdline_tools` reads Google's `repository2-3.xml`, picks the archive of
+  `cmdline-tools;latest` for this OS and architecture (Linux, Windows, macOS x64 or macOS arm64),
+  verifies its SHA-1 and unpacks it into `<root>/cmdline-tools/latest` with the built-in zip
+  extractor; `quick_setup` then installs the emulator, platform-tools and an image, creates the AVD
+  and boots it, reporting progress. A partial `Sdk` (`Sdk::partial`) lets `sdkmanager` run before
+  the emulator is installed.
+- **Platforms**: SDK discovery knows the macOS and Windows SDK folders and executable names
+  (`emulator.exe`, `adb.exe`, `avdmanager.bat`, `sdkmanager.bat`); `which` honours `PATHEXT` on
+  Windows; emulator processes are detached per platform (process group on Unix, detached process
+  flags on Windows) and reaped by a waiter thread so a stopped emulator never stays a zombie. The
+  emulator gRPC discovery files are read from each platform's runtime folder
+  (`$XDG_RUNTIME_DIR/avd/running`, `~/Library/Caches/TemporaryItems/avd/running`,
+  `%LOCALAPPDATA%\Temp\avd\running`).
+- **Native Extended Controls**: `avd-core/src/emulator_grpc.rs` finds the running emulator's
+  `pid_*.ini` discovery file (matching the adb serial/console port or AVD name), reads
+  `grpc.port` and the per-launch `grpc.token`, and calls `UiController/ShowExtendedControls` with
+  a bearer token over HTTP/2 (tonic + prost). GUI launches pass `-qt-hide-window -grpc <free port>
+  -grpc-use-token`, so the emulator keeps its Qt UI available but invisible until the native
+  Extended Controls window is requested. Physical devices and emulators started without that
+  endpoint do not show the button.
+- **Stale emulator locks**: before starting an AVD, `hardware-qemu.ini.lock` is checked; a lock
+  whose pid is alive and not a zombie refuses the start with a clear message, while a lock left by
+  a dead process is removed together with `multiinstance.lock`. This also fixes restarts after a
+  crash or forced stop.
 - **Live control and device bezels**: `avd-core/src/skin.rs` parses the SDK skin `layout` files
   (background/foreground art, display rectangle, offsets, landscape/portrait layouts), decodes the
   WebP/PNG frame art with the `image` crate, draws the raw screen frame through the frame art
@@ -285,7 +318,7 @@ shell fallback; target by text, `id:` or coordinates there. Within one MCP sessi
 
 ```
 crates/
-  avd-core/      SDK discovery, setup + bootstrap, AVD ini model, sdkmanager, adb, uiautomator
+  avd-core/      SDK discovery, setup + bootstrap, AVD ini model, sdkmanager, adb, uiautomator, skins, emulator gRPC
   avd-manager/   Rune GUI (main.rs: state, workers, poll; view.rs: list, control page, setup, dialogs)
   avd-mcp/       MCP stdio server, CLI (`call`, `skill`), tool schemas/dispatch, protocol tests
 skills/avd-emulator/SKILL.md   agent skill installed by `avd-mcp skill install`
@@ -320,7 +353,7 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
 | Device Manager (AVD list/create/edit/clone/wipe/delete/cold boot/stop/start, on-disk state, snapshots) | GUI + MCP (`avd_*`, `avd_snapshots`, `snapshot_*`) |
 | SDK Manager (platforms/tools/images list, install, uninstall, licenses, details) | GUI **SDK packages** + MCP (`sdk_list_packages`, `sdk_install`, `sdk_uninstall`, `sdk_licenses`, `system_images`) |
 | SDK setup / first-run | GUI setup checklist + **Set up automatically** / **Quick setup**; MCP `env_check`, `sdk_bootstrap`, `quickstart` |
-| Running Devices (screen mirror, tap, rotate, volume, back/home/recents, keyboard input, screenshots, extended controls) | GUI **Control** page; MCP `snapshot`, `screenshot`, `tap`, `drag`, `swipe`, `type_text`, `fill`, `key`, `device_rotate`, `device_power`, `device_battery`, `device_network`, `device_call`, `device_sms`, `device_location`, `emulator_console`, `screen_record` |
+| Running Devices (screen mirror, tap, rotate, volume, back/home/recents, keyboard input, screenshots, native Extended Controls) | GUI **Control** page (native emulator Extended Controls window over gRPC); MCP `snapshot`, `screenshot`, `tap`, `drag`, `swipe`, `type_text`, `fill`, `key`, `device_rotate`, `device_power`, `device_battery`, `device_network`, `device_call`, `device_sms`, `device_location`, `emulator_console`, `screen_record` |
 | Physical devices / Device Manager wireless pairing | GUI **Physical devices** + **Connect device…**; MCP `devices_list`, `adb_pair`, `adb_connect`, `adb_disconnect`, `adb_restart` |
 | Logcat | MCP `logcat` (lines, package pid, substring, level, tag, clear) and `crashes` |
 | Device Explorer / file transfer | MCP `files_list`, `read_file`, `delete_file`, `make_dir`, `push_file`, `pull_file` |
@@ -330,7 +363,8 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
 
 ## Notes and limitations
 
-- Linux only (Wayland/X11) for the GUI; it is not tested on macOS or Windows.
+- The GUI runs on Linux, macOS and Windows; release archives are built by
+  `.github/workflows/release.yml` for all three platforms.
 - The live preview refreshes about once a second (`adb exec-out screencap` takes ~1 s on a typical
   emulator); it is for watching and simple interaction, not for 60 fps mirroring (use `scrcpy` for
   that). Taps, keys, scrolls and typing are sent immediately regardless of the preview frame rate.
@@ -339,8 +373,11 @@ run `cargo update -p rune -p rune-kit`, then `cargo test --workspace`. Check Run
   creating an AVD. Pick the closest profile or edit an existing AVD.
 - `type_text` sends ASCII through `adb shell input text` (spaces work, `clear` uses Ctrl+A + Delete
   on API 31+); non-ASCII text is not supported by `input text`.
-- One emulator per AVD; `avd_start` refuses an AVD that is already running. The GUI starts windowed
-  emulators; use `avd-mcp` (or `emulator -avd NAME -no-window`) for headless ones.
+- One emulator per AVD; `avd_start` refuses an AVD that is already running. The GUI starts
+  emulators with the Qt window hidden and gRPC enabled (so the native Extended Controls window
+  works); use `avd-mcp` (or `emulator -avd NAME -no-window`) for pure headless ones without the
+  Extended Controls window. Emulators started outside the app without `-grpc` cannot open the
+  native window until restarted from AVD Manager.
 - `sdk_list_packages` and `sdk_install` need network access and use `sdkmanager`.
 
 ## License

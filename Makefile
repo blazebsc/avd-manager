@@ -26,10 +26,13 @@ run:
 	$(CARGO) run -p avd-manager
 
 install: build
-	install -Dm755 target/release/avd-manager $(BIN_DIR)/avd-manager
-	install -Dm755 target/release/avd-mcp $(BIN_DIR)/avd-mcp
-	install -Dm644 data/$(DESKTOP) $(APP_DIR)/$(DESKTOP)
-	install -Dm644 data/$(ICON) $(ICON_DIR)/$(ICON)
+	install -d $(BIN_DIR)
+	install -m 755 target/release/avd-manager $(BIN_DIR)/avd-manager
+	install -m 755 target/release/avd-mcp $(BIN_DIR)/avd-mcp
+	@if [ "$$(uname -s)" = "Linux" ]; then \
+		install -Dm644 data/$(DESKTOP) $(APP_DIR)/$(DESKTOP); \
+		install -Dm644 data/$(ICON) $(ICON_DIR)/$(ICON); \
+	fi
 	@echo "Installed under $(DESTDIR)$(PREFIX). Run avd-manager, or avd-mcp skill install for agents."
 
 uninstall:
@@ -38,7 +41,6 @@ uninstall:
 screenshots:
 	$(CARGO) run -q -p avd-manager -- --scene overview --snap docs/overview.png --size 940x680 --scale 1 --theme dark
 	$(CARGO) run -q -p avd-manager -- --scene control --snap docs/control.png --size 940x680 --scale 1 --theme dark
-	$(CARGO) run -q -p avd-manager -- --scene extended-controls --snap docs/extended-controls.png --size 940x680 --scale 1 --theme dark
 	$(CARGO) run -q -p avd-manager -- --scene create --snap docs/create.png --size 940x680 --scale 1 --theme dark
 	$(CARGO) run -q -p avd-manager -- --scene packages --snap docs/packages.png --size 940x680 --scale 1 --theme dark
 	$(CARGO) run -q -p avd-manager -- --scene setup --snap docs/setup.png --size 940x680 --scale 1 --theme dark

@@ -147,7 +147,8 @@ fn avd_from_files(name: &str, dir: &Path) -> Avd {
     let config = read_ini(&dir.join("config.ini"));
     let get = |key: &str| config.get(key).map(String::as_str).unwrap_or("");
     // system-images/<api>/<tag>/<abi>
-    let sysdir = get("image.sysdir.1").trim_end_matches('/');
+    let sysdir = get("image.sysdir.1").replace('\\', "/");
+    let sysdir = sysdir.trim_end_matches('/');
     let sys_parts: Vec<&str> = sysdir.split('/').filter(|p| !p.is_empty()).collect();
     let (api, tag, abi) = if sys_parts.len() >= 3 && sys_parts[0] == "system-images" {
         (
@@ -410,17 +411,107 @@ pub fn wipe_avd(sdk: &Sdk, name: &str) -> Result<Vec<String>, String> {
 pub struct LaunchOptions {
     /// Boot without loading a snapshot (`-no-snapshot-load`).
     pub cold: bool,
-    /// Boot without a window (`-no-window`), for agents and CI.
+    /// Boot without a window (`-no-window`), for agents and CI using the headless emulator binary.
     pub headless: bool,
+    /// GUI mode: use the normal emulator binary with its Qt window hidden (`-qt-hide-window`)
+    /// and enable the gRPC control endpoint on loopback with token authentication. That is how
+    /// Android Studio opens the emulator's native Extended Controls window for its own UI.
+    pub hidden_window: bool,
     /// Extra emulator flags.
     pub extra: Vec<String>,
 }
 
+/// Whether a process id still refers to a live process (zombies count as dead on Linux).
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(close) = stat.rfind(')')
+            && let Some(state) = stat[close + 1..].split_whitespace().next()
+        {
+            return state != "Z";
+        }
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: kill(pid, 0) only probes process existence.
+        unsafe { kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+            fn GetExitCodeProcess(handle: *mut core::ffi::c_void, code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: Win32 calls with a valid handle and out pointer; handle closed afterwards.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+}
+
+/// Remove emulator lock files left behind by a crashed or killed instance, and report a live
+/// lock pid (an instance that is still starting). A zombie child used to keep its pid in
+/// `hardware-qemu.ini.lock`, which made the next start fail with "Running multiple emulators
+/// with the same AVD".
+fn resolve_lock(dir: &Path) -> Result<(), String> {
+    let hw_lock = dir.join("hardware-qemu.ini.lock");
+    let multi_lock = dir.join("multiinstance.lock");
+    if let Ok(bytes) = std::fs::read(&hw_lock) {
+        let pid: u32 = bytes
+            .split(|byte| *byte == 0 || *byte == b'\n' || *byte == b'\r')
+            .next()
+            .and_then(|part| std::str::from_utf8(part).ok())
+            .and_then(|text| text.trim().parse().ok())
+            .unwrap_or(0);
+        if pid > 0 && process_alive(pid) {
+            return Err(format!(
+                "AVD is already starting or running (pid {pid}); wait for it or stop it first"
+            ));
+        }
+        let _ = std::fs::remove_file(&hw_lock);
+        let _ = std::fs::remove_file(&multi_lock);
+    } else if multi_lock.exists() {
+        // No pid lock, only a leftover second lock from a crash.
+        let _ = std::fs::remove_file(&multi_lock);
+    }
+    Ok(())
+}
+
+/// Reserve a free localhost TCP port for the emulator gRPC endpoint.
+fn free_grpc_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|listener| listener.local_addr().ok())
+        .map(|addr| addr.port())
+}
+
 /// Start an AVD in the background (detached process group; output discarded).
 pub fn start_avd(sdk: &Sdk, name: &str, options: &LaunchOptions) -> Result<u32, String> {
-    avd_dir(sdk, name)?;
+    let dir = avd_dir(sdk, name)?;
     if let Some(serial) = device::serial_for_avd(sdk, name) {
         return Err(format!("AVD \"{name}\" is already running on {serial}"));
+    }
+    if !options.extra.iter().any(|flag| flag == "-read-only") {
+        resolve_lock(&dir).map_err(|error| format!("AVD \"{name}\": {error}"))?;
     }
     let mut cmd = sdk.command(&sdk.emulator, &[]);
     cmd.arg("-avd").arg(name);
@@ -430,19 +521,45 @@ pub fn start_avd(sdk: &Sdk, name: &str, options: &LaunchOptions) -> Result<u32, 
     if options.headless {
         cmd.arg("-no-window").arg("-no-audio").arg("-no-boot-anim");
     }
+    if options.hidden_window {
+        // Same setup as Android Studio's Running Devices: no visible emulator window, but the
+        // Qt UI lives so its native Extended Controls window can be opened over gRPC.
+        cmd.arg("-qt-hide-window");
+        if let Some(port) = free_grpc_port() {
+            cmd.arg("-grpc")
+                .arg(port.to_string())
+                .arg("-grpc-use-token");
+        }
+    }
     for extra in &options.extra {
         cmd.arg(extra);
     }
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.process_group(0);
-    let child = cmd
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start emulator for \"{name}\": {e}"))?;
-    Ok(child.id())
+    let pid = child.id();
+    // Reap the emulator when it exits. Without this, a stopped or crashed emulator stays a
+    // zombie child of the GUI, and its pid in hardware-qemu.ini.lock blocks the next start.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 /// Stop a running AVD through the emulator console (`adb emu kill`).
@@ -638,7 +755,7 @@ mod tests {
 
     fn fake_sdk(home: &Path) -> Sdk {
         std::fs::create_dir_all(home.join("emulator")).unwrap();
-        std::fs::write(home.join("emulator/emulator"), b"x").unwrap();
+        std::fs::write(crate::sdk::emulator_path(home), b"x").unwrap();
         let mut sdk = Sdk::from_root(home).unwrap();
         sdk.avd_home = home.to_path_buf();
         sdk
@@ -846,6 +963,33 @@ mod tests {
         assert_eq!(avd.cores, 4);
         assert_eq!(avd.disk, "8G");
         assert_eq!(avd.device, "pixel_8");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clears_stale_emulator_locks_but_keeps_live_ones() {
+        let tmp = env::temp_dir().join(format!("avd-core-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        // A lock recording a pid that cannot exist is stale and removed with multiinstance.lock.
+        std::fs::write(tmp.join("hardware-qemu.ini.lock"), "4294967290\0").unwrap();
+        std::fs::write(tmp.join("multiinstance.lock"), b"").unwrap();
+        resolve_lock(&tmp).expect("stale lock cleared");
+        assert!(!tmp.join("hardware-qemu.ini.lock").exists());
+        assert!(!tmp.join("multiinstance.lock").exists());
+        // A lock held by the current (alive) process refuses the start and leaves the files.
+        std::fs::write(
+            tmp.join("hardware-qemu.ini.lock"),
+            format!("{}\0", std::process::id()),
+        )
+        .unwrap();
+        std::fs::write(tmp.join("multiinstance.lock"), b"").unwrap();
+        assert!(resolve_lock(&tmp).is_err());
+        assert!(tmp.join("hardware-qemu.ini.lock").exists());
+        // A leftover multiinstance.lock without a pid lock is removed too.
+        std::fs::remove_file(tmp.join("hardware-qemu.ini.lock")).unwrap();
+        resolve_lock(&tmp).expect("orphan multiinstance lock cleared");
+        assert!(!tmp.join("multiinstance.lock").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

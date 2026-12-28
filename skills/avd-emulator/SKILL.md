@@ -1,6 +1,6 @@
 ---
 name: avd-emulator
-description: Drive Android emulators (AVDs) and physical Android phones (USB or Wi-Fi debugging) with the avd-mcp MCP tools or CLI - set up the SDK from scratch, create/start/stop AVDs, download system images with sdkmanager, pair/connect/disconnect devices, install and launch APKs, inspect APKs, read the screen as text with @eN refs, tap/type/fill/scroll/drag, wait for UI, read logcat/crashes, manage device files and take screenshots. Use for Android QA, UI automation, crash triage, reproduction steps, or running Android apps on Linux without Android Studio.
+description: Drive Android emulators (AVDs) and physical Android phones (USB or Wi-Fi debugging) with the avd-mcp MCP tools or CLI - set up the SDK from scratch, create/start/stop AVDs, download system images with sdkmanager, pair/connect/disconnect devices, install and launch APKs, inspect APKs, read the screen as text with @eN refs, tap/type/fill/scroll/drag, wait for UI, read logcat/crashes, manage device files and take screenshots. Use for Android QA, UI automation, crash triage, reproduction steps, or running Android apps on Linux, macOS or Windows without Android Studio.
 ---
 
 # Driving Android emulators (avd-mcp)
@@ -21,15 +21,16 @@ Every tool's exact arguments are in `tools/list`; this file teaches the loop.
 ## 0. First-time setup (new machine or missing SDK)
 
 ```jsonc
-env_check {}                                    // JSON: SDK tools, Java, /dev/kvm, curl, unzip, disk, next_step
+env_check {}                                    // JSON: SDK tools, Java, hardware acceleration, curl, disk, next_step
 sdk_bootstrap {"root": "/optional/sdk/root"}    // download Google's cmdline-tools (default $ANDROID_HOME or ~/Android/Sdk)
 sdk_licenses {}                                 // accept pending SDK licenses
 quickstart {}                                   // ONE CALL: bootstrap + emulator + platform-tools + image + AVD + boot
 ```
 
 - `env_check {}` is read-only and tells you what is missing (`next_step`: `bootstrap_sdk`,
-  `install_runtime`, `install_image`, `create_avd` or `ready`) and whether `/dev/kvm` (hardware
-  acceleration), Java, `curl`, `unzip` and enough disk are available.
+  `install_runtime`, `install_image`, `create_avd` or `ready`) and whether hardware acceleration
+  (KVM on Linux, Hypervisor.framework on macOS, WHPX/AEHD on Windows), Java, `curl` and enough disk
+  are available. `accelerator` carries the human-readable acceleration detail.
 - `quickstart` is the lazy path and is idempotent: `quickstart {"name": "Pixel_8_API_36",
   "headless": true, "timeout_s": 240}` installs whatever is missing (first run downloads about
   1.5 GB), creates the AVD from the `pixel_8` profile (or an existing AVD with that name) and boots
@@ -37,8 +38,9 @@ quickstart {}                                   // ONE CALL: bootstrap + emulato
   `start: false` (set up without booting), `root` (non-default SDK folder). It blocks for the
   downloads and the boot; the result has `schema`, `avd`, `created`, `started`, `serial`,
   `boot_ms`, `image`, `root` and the `log`/`tail` lines.
-- Needs Java 17+ on `PATH`; `sdk_bootstrap` needs `curl` and `unzip`. Without KVM the emulator
-  still runs but is very slow, say so if `env_check.kvm` is false.
+- Needs Java 17+ on `PATH`; `sdk_bootstrap` needs `curl` (zip extraction is built in and the
+  right Linux/macOS/Windows archive is chosen automatically). Without hardware acceleration the
+  emulator still runs but is very slow, say so if `env_check.kvm` is false.
 - Already have an SDK? Skip to section 1; use `sdk_install` for extra packages and `sdk_uninstall`
   to remove them.
 
